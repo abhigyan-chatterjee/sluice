@@ -32,7 +32,7 @@ Sluice is a production-grade, tiered, free-first web search and extraction engin
   Implements a nine-class block classifier: `ok`, `js_required`, `rate_limited`, `challenge`, `forbidden`, `auth_required`, `payment_required`, `policy_blocked` and `error`. Vendor markers (Cloudflare, Imperva, PerimeterX/HUMAN, Kasada, Akamai, DataDome, AWS WAF, Fastly) feed the `challenge` class. Escalates extraction across three stages: HTTP (httpx + trafilatura) → real Chromium through Playwright → the Camofox REST server, stopping at authentication and policy boundaries. Checks `robots.txt` before the first request and `X-Robots-Tag`/`Content-Signal` on every response.
 
 ### Hermetic Test Story
-- **Test Results**: `560 passed, 10 skipped`, 0 failed across 13 test modules at the pinned commit `2737453`. The ten skips are the opt-in live vendor tests gated by `SLUICE_LIVE_TESTS=1`. Re-run `pytest -q` at the tip of `main` for the current number.
+- **Test Results**: `655 passed, 10 skipped`, 0 failed across 15 test modules at the pinned commit `2280c3d`. The ten skips are the opt-in live vendor tests gated by `SLUICE_LIVE_TESTS=1`. Re-run `pytest -q` at the tip of `main` for the current number.
 - **Hermetic Isolation**: Tests run against a synthetic temporary `HERMES_HOME` with zero writes to host configuration or live agent state.
 - **Validation**:
   - `hermes plugins doctor --ci`: Passed (exit code 0).
@@ -52,7 +52,7 @@ Sluice provides a drop-in replacement for Hermes search and extract providers, u
 ### Manifest Summary
 - **Catalog Key**: `sluice-search` (the `sluice` key is already taken upstream by an unrelated plugin)
 - **Name**: `sluice`
-- **Version**: `1.0.0`
+- **Version**: `1.1.0`
 - **Kind**: `backend`
 - **Manifest Version**: `2`
 - **Provides Web Providers**: `[sluice]`
@@ -103,7 +103,7 @@ hermes config set web.extract_backend sluice-search
 ```
 
 ### Verification
-- 560 unit and integration tests passing, 10 skipped in a hermetic environment at the pinned commit `2737453`.
+- 655 unit and integration tests passing, 10 skipped in a hermetic environment at the pinned commit `2280c3d`.
 - `hermes plugins doctor --ci` and `hermes plugins validate` pass with 0 errors.
 ```
 
@@ -143,7 +143,7 @@ done; the catalog PR is open; the Typeform is the remaining step.
 | **Plugin Name** | `sluice-search` | `plugin.yaml:1`. The name cannot be `sluice`: an unrelated plugin already owns `plugin-catalog/sluice.yaml` upstream (orjinameh/airlock), and Hermes names the install folder and settings key from the manifest name. The display title stays `Sluice`. |
 | **Short Description / Tagline** | Tiered free-first web search and extraction router and backend manager for Hermes | `plugin.yaml:3` |
 | **Public Repository URL** | `https://github.com/abhigyan-chatterjee/sluice` | Public GitHub repo on `main` |
-| **Pinned Commit SHA** | `2737453c61497a22b8bfd533a726ddf3c79d9a30` (the tree the catalog entry pins; re-check against the tip of `main` at submit time) | pytest 560 passed / 10 skipped on this SHA; `hermes plugins validate` 16/16 |
+| **Pinned Commit SHA** | `2280c3dde8bc6d52ff544932889f5d4d9b4f6a1e` (the tree the catalog entry pins; re-check against the tip of `main` at submit time) | pytest 655 passed / 10 skipped on this SHA; `hermes plugins validate` 16/16 |
 | **License** | `MIT` | `LICENSE`, `plugin.yaml:5` |
 | **Author Name** | Abhigyan Chatterjee | `plugin.yaml:4` |
 | **Contact Email** | `abhi@nullbit.in` | Personal dev/project contact |
