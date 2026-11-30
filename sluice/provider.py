@@ -71,6 +71,7 @@ SECRET_ENVS: tuple[str, ...] = (
     "TAVILY_API_KEY",
     "KEENABLE_API_KEY",
     "BRAVE_API_KEY",
+    "GEMINI_API_KEY",
     "PERPLEXITY_API_KEY",
     "XAI_API_KEY",
     "DEEPSEEK_API_KEY",
@@ -125,11 +126,14 @@ class SluiceWebSearchProvider(_WebSearchProviderBase):
         return True
 
     def settings(self) -> Dict[str, Any]:
-        """Resolved settings; cheap enough for the ``hermes tools`` paint, and cached."""
-        if self._settings is None:
-            from .config import load_settings
+        """Resolved settings; reloads dynamically when bound to a live host context."""
+        from .config import load_settings
 
+        if self._ctx is not None:
             self._settings = load_settings(self._ctx)
+            return self._settings
+        if self._settings is None:
+            self._settings = load_settings(None)
         return self._settings
 
     def is_available(self) -> bool:
@@ -168,8 +172,13 @@ class SluiceWebSearchProvider(_WebSearchProviderBase):
     # ── routing ─────────────────────────────────────────────────────────────────────
 
     def router(self):
-        """Build the router (and its store) on first use, once per provider instance."""
+        """Build the router (and its store) on first use, refreshing settings when live."""
         if self._router is not None:
+            if self._ctx is not None:
+                try:
+                    self._router._settings = dict(self.settings())
+                except Exception:  # noqa: BLE001
+                    pass
             return self._router
         with self._lock:
             if self._router is not None:

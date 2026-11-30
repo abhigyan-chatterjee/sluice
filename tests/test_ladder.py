@@ -52,6 +52,16 @@ def skipped_chromium(url, **kwargs):
     )
 
 
+def skipped_camofox(url, **kwargs):
+    return StageOutcome(
+        stage="camofox",
+        block_class="error",
+        url=url,
+        skipped=True,
+        reason="test: no camofox",
+    )
+
+
 def ok_chromium(url, **kwargs):
     return StageOutcome(
         stage="chromium",
@@ -279,7 +289,7 @@ def test_cloudflare_challenge_climbs_and_names_the_vendor(store):
 
 def test_imperva_200_with_83_bytes_is_a_challenge(store):
     with running_server() as base:
-        item = fetch(f"{base}/imperva", store=store, chromium=skipped_chromium)
+        item = fetch(f"{base}/imperva", store=store, chromium=skipped_chromium, camofox=skipped_camofox)
     assert item["stages"][0]["block_class"] == "challenge"
     assert item["block_class"] == "challenge"
     assert "x-iinfo" in " ".join(item["stages"][0]["signals"])
@@ -777,3 +787,245 @@ def test_http_redirect_to_public_address_is_followed():
 
     outcome = http_stage("http://example.com/go", client=client)
     assert outcome.block_class == "ok"
+
+
+# ── Phase 2: Markdown negotiation, CDP attach, SPA wait ─────────────────────────
+
+
+def test_http_stage_negotiates_markdown_and_passes_through_text_markdown():
+    seen_accept: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_accept.append(request.headers.get("accept", ""))
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/markdown; charset=utf-8"},
+            text="# Markdown Page\n\nDirect markdown body.",
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    from sluice.ladder import http_stage
+
+    outcome = http_stage("https://example.com/docs", client=client, prefer_markdown=True)
+    assert outcome.block_class == "ok"
+    assert seen_accept[0].startswith("text/markdown,")
+    assert outcome.title == "Markdown Page"
+    assert outcome.content == "# Markdown Page\n\nDirect markdown body."
+
+
+def test_chromium_stage_cdp_attach_keeps_user_browser_open_and_falls_back(monkeypatch):
+    class _CdpPage(_FakePage):
+        def __init__(self) -> None:
+            self.closed = False
+            self.routes: list[str] = []
+
+        def route(self, pattern, fn):
+            self.routes.append(pattern)
+
+        def close(self):
+            self.closed = True
+
+    class _CdpContext(_FakeContext):
+        def __init__(self) -> None:
+            self.closed = False
+            self.pages: list[_CdpPage] = []
+
+        def new_page(self):
+            p = _CdpPage()
+            self.pages.append(p)
+            return p
+
+        def close(self):
+            self.closed = True
+
+    class _CdpBrowser:
+        def __init__(self) -> None:
+            self.contexts = [_CdpContext()]
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    cdp_browser = _CdpBrowser()
+    runtime = _install_fake_playwright(monkeypatch)
+    cdp_calls: list[tuple[str, int]] = []
+
+    def connect_over_cdp(url, timeout=5000):
+        cdp_calls.append((url, timeout))
+        return cdp_browser
+
+    runtime.chromium.connect_over_cdp = connect_over_cdp  # type: ignore[attr-defined]
+
+    outcome = chromium_stage("https://example.test/page", cdp_url="http://127.0.0.1:9222/")
+    assert outcome.block_class == "ok"
+    assert cdp_calls and cdp_calls[0][0] == "http://127.0.0.1:9222"
+    assert "via cdp" in outcome.signals
+    assert cdp_browser.closed is False
+    assert cdp_browser.contexts[0].closed is False
+    assert cdp_browser.contexts[0].pages[0].closed is True
+    assert cdp_browser.contexts[0].pages[0].routes == ["**/*"]
+
+    # When CDP fails to connect, fall back cleanly to local Chromium launch.
+    monkeypatch.setattr("sluice.ladder.playwright_chromium_build", lambda: "/home/x/.cache/ms-playwright/chromium-1")
+    runtime.chromium.connect_over_cdp = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("conn refused"))  # type: ignore[attr-defined]
+    fallback = chromium_stage("https://example.test/page", cdp_url="http://127.0.0.1:9222")
+    assert fallback.block_class == "ok"
+    assert len(runtime.chromium.calls) == 1
+    assert "via cdp" not in fallback.signals
+
+
+def test_chromium_stage_waits_for_spa_hydration_when_initial_dom_is_shell(monkeypatch):
+    class _SpaPage(_FakePage):
+        def __init__(self) -> None:
+            self.hydrated = False
+            self.waited = False
+
+        def wait_for_function(self, expr, timeout=None):
+            self.waited = True
+            self.hydrated = True
+
+        def content(self):
+            if not self.hydrated:
+                return "<html><body><div id='root'></div></body></html>"
+            return "<html><head><title>SPA</title></head><body><main><p>" + ("Hydrated content " * 15) + "</p></main></body></html>"
+
+        def close(self):
+            return None
+
+    class _SpaContext(_FakeContext):
+        def new_page(self):
+            return _SpaPage()
+
+    class _SpaBrowser(_FakeBrowser):
+        def new_context(self, **kwargs):
+            self.contexts.append(kwargs)
+            return _SpaContext()
+
+    runtime = _install_fake_playwright(monkeypatch)
+    runtime.chromium.launch = lambda **kwargs: _SpaBrowser()  # type: ignore[attr-defined]
+    monkeypatch.setattr("sluice.ladder.playwright_chromium_build", lambda: "/home/x/.cache/ms-playwright/chromium-1")
+
+    outcome = chromium_stage("https://example.test/spa")
+    assert outcome.block_class == "ok"
+    assert "Hydrated content" in outcome.content
+
+
+# ── Browse-inspired features: domain policy, masking, main scope, lent tabs ──
+
+
+def test_domain_policy_blocks_before_network_and_on_redirect(monkeypatch):
+    monkeypatch.setattr("sluice.ladder._is_public_http_target", lambda _u: True)
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url))
+        if request.url.host == "allowed.example" and request.url.path == "/robots.txt":
+            return httpx.Response(200, text="")
+        if request.url.host == "allowed.example":
+            return httpx.Response(302, headers={"Location": "https://blocked.example/secret"})
+        return httpx.Response(200, text="<html><body><p>secret</p></body></html>")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=True)
+    pre_blocked = fetch(
+        "https://blocked.example/page",
+        http_client=client,
+        settings={"blocked_domains": "blocked.example"},
+    )
+    assert pre_blocked["block_class"] == "policy_blocked"
+    assert pre_blocked["blocked_by_policy"] is True
+    assert calls == []
+
+    redir_blocked = fetch(
+        "https://allowed.example/go",
+        http_client=client,
+        settings={"allowed_domains": "allowed.example", "blocked_domains": "blocked.example"},
+    )
+    assert redir_blocked["block_class"] == "policy_blocked"
+    assert redir_blocked["blocked_by_policy"] is True
+
+
+def test_sensitive_field_masking_and_main_area_scoping():
+    from sluice.ladder import clean_html, redact_sensitive_text, sanitize_html_for_extract
+
+    raw_html = (
+        "<html><body><nav>Home Pricing Docs</nav>"
+        "<main><p>Primary documentation content that is definitely longer than eighty characters overall.</p></main>"
+        "<input type='password' value='supersecret' /><textarea>draft otp 1234</textarea>"
+        "<div contenteditable='true'>private note</div>"
+        "<footer>Copyright 2026</footer></body></html>"
+    )
+    sanitized = sanitize_html_for_extract(raw_html)
+    assert "supersecret" not in sanitized
+    assert "draft otp 1234" not in sanitized
+    assert "private note" not in sanitized
+
+    scoped = clean_html(sanitized)
+    assert "Primary documentation content" in scoped
+    assert "Home Pricing Docs" not in scoped
+    assert "Copyright 2026" not in scoped
+
+    masked = redact_sensitive_text("Authorization: Bearer abcdef12345678 and key sk-1234567890abcdefghij1234")
+    assert "abcdef12345678" not in masked
+    assert "sk-1234567890abcdefghij1234" not in masked
+    assert "[REDACTED]" in masked
+
+
+def test_chromium_stage_reads_lent_cdp_tab_without_navigating_or_closing(monkeypatch):
+    class _LentPage(_FakePage):
+        url = "https://app.example.com/dashboard"
+
+        def __init__(self) -> None:
+            self.goto_called = False
+            self.closed = False
+
+        def goto(self, *args, **kwargs):
+            self.goto_called = True
+            raise AssertionError("lent tab must not be navigated away")
+
+        def content(self):
+            return (
+                "<html><head><title>Dashboard</title></head><body>"
+                "<main><p>" + ("Signed in dashboard metrics " * 8) + "</p>"
+                "<input type='text' value='secret-form-val'></main></body></html>"
+            )
+
+        def title(self):
+            return "Dashboard"
+
+        def close(self):
+            self.closed = True
+
+    class _LentContext(_FakeContext):
+        def __init__(self) -> None:
+            self.pages = [_LentPage()]
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    class _LentBrowser:
+        def __init__(self) -> None:
+            self.contexts = [_LentContext()]
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    lent_browser = _LentBrowser()
+    runtime = _install_fake_playwright(monkeypatch)
+    runtime.chromium.connect_over_cdp = lambda url, timeout=5000: lent_browser  # type: ignore[attr-defined]
+
+    outcome = chromium_stage(
+        "https://app.example.com/dashboard",
+        cdp_url="http://127.0.0.1:9222",
+        lent_urls=["https://app.example.com/dashboard"],
+    )
+    page = lent_browser.contexts[0].pages[0]
+    assert outcome.block_class == "ok"
+    assert "via cdp lent-tab" in outcome.signals
+    assert "Signed in dashboard metrics" in outcome.content
+    assert "secret-form-val" not in outcome.content
+    assert page.goto_called is False
+    assert page.closed is False
+    assert lent_browser.contexts[0].closed is False
+    assert lent_browser.closed is False

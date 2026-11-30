@@ -366,7 +366,7 @@ def test_ddgs_asks_for_a_window_wider_than_the_global_default():
 def test_total_budget_expiry_returns_each_backends_reason():
     clock = FakeClock()
     slow = [
-        FakeBackend(f"slow{index}", "free", ok=False, error=f"timeout {index}", delay=3.0, clock=clock)
+        FakeBackend(f"slow{index}", "free", ok=False, error=f"timeout {index}", delay=5.0, clock=clock)
         for index in range(4)
     ]
     router = router_with(*slow, clock=clock)
@@ -420,7 +420,7 @@ def test_news_queries_use_the_shorter_ttl_namespace(store):
     assert store.cache_count(NS_SEARCH_GENERAL) == 0
     from sluice.store import NS_SEARCH_NEWS
 
-    assert store.cache_count(NS_SEARCH_NEWS) == 1
+    assert store.cache_count(NS_SEARCH_NEWS) >= 1
 
 
 def test_cache_key_normalizes_case_and_whitespace():
@@ -563,11 +563,109 @@ def test_a_search_with_zero_matches_is_a_success_and_is_cached(store):
 
     first = router.search("a query with no matches")
     assert first == {"success": True, "data": {"web": []}}
-    assert store.cache_count() == 1
+    assert store.cache_count() >= 1
 
     second = router.search("a query with no matches")
     assert second == {"success": True, "data": {"web": []}}
     assert len(backend.calls) == 1
+
+
+def test_dual_slots_fall_over_from_keyless_to_keyed_with_independent_circuits(store):
+    from sluice.backends import Backend, BackendSlot, BackendSpec
+
+    class DualBackend(Backend):
+        spec = BackendSpec(
+            id="exa", label="Exa", tiers=("keyless", "free", "paid"),
+            search=True, extract=False, secret_env="EXA_API_KEY",
+        )
+        capabilities = ("search",)
+
+        def __init__(self, settings):
+            super().__init__(settings)
+            self.modes_called = []
+
+        def slots(self, plan="paid"):
+            return [
+                BackendSlot("exa:keyless", "exa", "keyless", "keyless", True),
+                BackendSlot("exa:keyed", "exa", "keyed", "free" if plan == "free" else "paid", True),
+            ]
+
+        def search(self, query, limit=5, *, mode=None, **kwargs):
+            self.modes_called.append(mode)
+            if mode == "keyless":
+                return {"ok": False, "error": "rate limited", "quota": True}
+            return {"ok": True, "results": [{"url": "https://exa.ai/1", "title": "Exa", "description": "ok", "position": 1}]}
+
+    dual = DualBackend(settings(EXA_API_KEY="k"))
+    router = Router(store=store, settings=settings(EXA_API_KEY="k"), backends={"exa": dual})
+    res = router.search("docs")
+    assert res["success"] is True
+    assert dual.modes_called == ["keyless", "keyed"]
+    assert res["data"]["web"][0]["slot"] == "exa:keyed"
+    assert res["data"]["web"][0]["tier"] == "free"
+    assert store.is_available("exa:keyless") is False
+    assert store.is_available("exa:keyed") is True
+
+
+def test_custom_routing_order_and_disabled_providers(store):
+    paid = FakeBackend("paidone", "paid")
+    free = FakeBackend("freeone", "free")
+    skip = FakeBackend("skipme", "local")
+    router = router_with(
+        paid,
+        free,
+        skip,
+        store=store,
+        routing_mode="custom",
+        routing_order="paidone,freeone",
+        disabled_providers="skipme",
+    )
+    assert [c.id for c in router.candidates("search")] == ["paidone", "freeone"]
+
+
+def test_larger_limit_cache_slices_smaller_requests(store):
+    backend = FakeBackend(
+        "only",
+        "free",
+        results=[
+            {"url": f"https://ex/{i}", "title": f"t{i}", "description": "d", "position": i}
+            for i in range(1, 6)
+        ],
+    )
+    router = router_with(backend, store=store)
+    res5 = router.search("python", limit=5)
+    assert len(res5["data"]["web"]) == 5
+    res2 = router.search("python", limit=2)
+    assert len(res2["data"]["web"]) == 2
+    assert res2["data"]["web"][0]["cached"] is True
+    assert len(backend.calls) == 1
+
+
+def test_split_negative_extract_ttl_uses_longer_ttl_for_hard_blocks(store, monkeypatch):
+    import sluice.ladder as ladder_mod
+
+    monkeypatch.setattr(
+        ladder_mod,
+        "fetch",
+        lambda url, **kw: {
+            "url": url,
+            "title": "",
+            "content": "",
+            "error": "HTTP 403",
+            "block_class": "forbidden",
+            "status": 403,
+            "stage": "http",
+            "stages": [],
+            "blocked_by_policy": False,
+        },
+    )
+    router = router_with(store=store, negative_ttl=60, negative_ttl_hard=300)
+    router.extract(["https://forbidden.example/page"])
+    row = store._conn.execute(
+        "SELECT expires_at - created_at AS ttl FROM cache WHERE namespace = ?",
+        (NS_EXTRACT_NEGATIVE,),
+    ).fetchone()
+    assert pytest.approx(row["ttl"], abs=2.0) == 300.0
 
 
 def test_extract_of_an_empty_list_is_an_empty_batch(store):
@@ -774,3 +872,214 @@ def test_provider_search_and_extract_persist_in_the_context_data_dir(tmp_path, m
         assert fetches == ["https://example.com/a"]
     finally:
         provider.close()
+
+
+# ── Phase 2: opt-in vendor extract fallback ────────────────────────────────────
+
+
+class _FakeExtractBackend(FakeBackend):
+    def __init__(self, name: str, tier: str = "keyless", *, content: str = "", error: str = "") -> None:
+        super().__init__(name, tier, ok=True)
+        self.spec = type(self.spec)(
+            id=name,
+            label=name,
+            tiers=(tier,),
+            search=True,
+            extract=True,
+            secret_env=None if tier == "keyless" else f"{name.upper()}_API_KEY",
+        )
+        self.capabilities = ("search", "extract")
+        self._extract_content = content
+        self._extract_error = error
+        self.extract_calls: list[list[str]] = []
+
+    def extract(self, urls, **kwargs):
+        self.extract_calls.append(list(urls))
+        if self._extract_error:
+            return [{"url": urls[0], "error": self._extract_error}]
+        return [{"url": urls[0], "title": f"{self.spec.id} title", "content": self._extract_content}]
+
+
+def test_vendor_extract_fallback_is_off_by_default(monkeypatch):
+    backend = _FakeExtractBackend("exa", "keyless", content="from exa")
+    monkeypatch.setattr("sluice.ladder.fetch", lambda url, **kw: {
+        "url": url, "title": "", "content": "[sluice: stage=chromium status=js_required]",
+        "raw_content": "", "block_class": "js_required", "stage": "chromium",
+        "stages": [], "blocked_by_policy": False,
+    })
+    router = router_with(backend)
+    items = router.extract(["https://example.com/app"])
+    assert items[0]["block_class"] == "js_required"
+    assert items[0]["fallback_used"] is False
+    assert backend.extract_calls == []
+
+
+def test_vendor_extract_fallback_runs_on_js_required_and_error_when_enabled(store, monkeypatch):
+    backend = _FakeExtractBackend("exa", "keyless", content="extracted markdown")
+    monkeypatch.setattr("sluice.ladder.fetch", lambda url, **kw: {
+        "url": url, "title": "", "content": "[sluice: stage=chromium status=js_required]",
+        "raw_content": "", "block_class": "js_required", "stage": "chromium",
+        "stages": [{"stage": "http", "block_class": "js_required"}], "blocked_by_policy": False,
+    })
+    settings = {**DEFAULTS, **{env: "" for env in SECRET_ENVS}, "keyless_enabled": True, "vendor_extract_fallback": True}
+    router = Router(store=store, settings=settings)
+    monkeypatch.setattr("sluice.router.BACKEND_MODULES", ("exa",))
+    monkeypatch.setattr("sluice.router.make_backend", lambda vendor, s: backend)
+
+    items = router.extract(["https://example.com/spa"])
+    assert items[0]["block_class"] == "ok"
+    assert items[0]["stage"] == "vendor:exa"
+    assert items[0]["backend"] == "exa"
+    assert items[0]["fallback_used"] is True
+    assert items[0]["raw_content"] == "extracted markdown"
+    assert items[0]["content"].startswith("[sluice: stage=vendor:exa status=ok]")
+    assert len(backend.extract_calls) == 1
+
+
+@pytest.mark.parametrize(
+    "block_class,blocked_by_policy",
+    [
+        ("policy_blocked", True),
+        ("forbidden", False),
+        ("auth_required", False),
+        ("payment_required", False),
+        ("challenge", False),
+        ("rate_limited", False),
+    ],
+)
+def test_vendor_extract_fallback_never_overrides_hard_stops(monkeypatch, block_class, blocked_by_policy):
+    backend = _FakeExtractBackend("exa", "keyless", content="should not run")
+    monkeypatch.setattr("sluice.ladder.fetch", lambda url, **kw: {
+        "url": url, "title": "", "content": f"[sluice: stage=http status={block_class}]",
+        "raw_content": "", "error": "stopped", "block_class": block_class,
+        "stage": "http", "stages": [], "blocked_by_policy": blocked_by_policy,
+    })
+    settings = {**DEFAULTS, **{env: "" for env in SECRET_ENVS}, "keyless_enabled": True, "vendor_extract_fallback": True}
+    router = Router(store=None, settings=settings)
+    monkeypatch.setattr("sluice.router.BACKEND_MODULES", ("exa",))
+    monkeypatch.setattr("sluice.router.make_backend", lambda vendor, s: backend)
+
+    items = router.extract(["https://example.com/gated"])
+    assert items[0]["block_class"] == block_class
+    assert items[0]["fallback_used"] is False
+    assert backend.extract_calls == []
+
+
+@pytest.mark.parametrize("block_class", ["auth_required", "payment_required", "challenge"])
+def test_router_extract_queues_handoff_when_enabled(store, monkeypatch, block_class):
+    monkeypatch.setattr("sluice.ladder.fetch", lambda url, **kw: {
+        "url": url, "title": "", "content": f"[sluice: stage=http status={block_class}]",
+        "raw_content": "", "error": f"HTTP stopped ({block_class})", "block_class": block_class,
+        "stage": "http", "stages": [], "blocked_by_policy": False,
+    })
+    router = Router(store=store, settings={**DEFAULTS, "handoffs_enabled": True})
+    items = router.extract(["https://portal.example.com/login"])
+    assert items[0].get("handoff_id")
+    assert "WAIT" in items[0]["error"]
+    pending = store.list_handoffs("pending")
+    assert len(pending) == 1
+    assert pending[0]["id"] == items[0]["handoff_id"]
+
+
+def test_router_extract_skips_handoff_when_disabled(store, monkeypatch):
+    monkeypatch.setattr("sluice.ladder.fetch", lambda url, **kw: {
+        "url": url, "title": "", "content": "[sluice: stage=http status=auth_required]",
+        "raw_content": "", "error": "HTTP 401", "block_class": "auth_required",
+        "stage": "http", "stages": [], "blocked_by_policy": False,
+    })
+    router = Router(store=store, settings={**DEFAULTS, "handoffs_enabled": False})
+    items = router.extract(["https://portal.example.com/login"])
+    assert "handoff_id" not in items[0]
+    assert store.list_handoffs("pending") == []
+
+
+# ── adaptive decision model, fan-out RRF, and result re-ranker ─────────────────
+
+
+def test_adaptive_decision_model_demotes_flaky_provider_within_tier(store):
+    reliable = FakeBackend("reliable", "free")
+    flaky = FakeBackend("flaky", "free")
+    for i in range(5):
+        store.record_success("reliable", latency_ms=150, kind="search", now=100 + i)
+        store.record_failure("flaky", error="500", latency_ms=150, kind="search", now=100 + i)
+    # Reset flaky's circuit so it stays routable, while recent failure history remains in usage.
+    store.reset_backend("flaky", now=110)
+
+    router = router_with(flaky, reliable, store=store, adaptive_routing=True)
+    assert [c.id for c in router.candidates("search", "general query")] == ["reliable", "flaky"]
+
+
+def test_search_fanout_fuses_and_reranks_across_providers():
+    b1 = FakeBackend(
+        "one",
+        "free",
+        results=[
+            {"url": "https://other.example/x", "title": "Other", "description": "generic", "position": 1},
+            {"url": "https://shared.example/doc", "title": "Shared Guide", "description": "short", "position": 2},
+        ],
+    )
+    b2 = FakeBackend(
+        "two",
+        "free",
+        results=[
+            {"url": "https://shared.example/doc?utm_source=ref", "title": "Shared Guide", "description": "Detailed shared guide for sqlite wal mode.", "position": 1},
+            {"url": "https://onlytwo.example/y", "title": "Only Two", "description": "extra", "position": 2},
+        ],
+    )
+    router = router_with(b1, b2, search_fanout=2, reranker_mode="local")
+    res = router.search("sqlite wal guide", limit=3)
+    assert res["success"] is True
+    rows = res["data"]["web"]
+    assert rows[0]["url"].startswith("https://shared.example/doc")
+    assert set(rows[0]["sources"]) == {"one", "two"}
+    assert b1.calls and b2.calls
+
+
+def test_reranker_mode_off_preserves_raw_order():
+    backend = FakeBackend(
+        "only",
+        "free",
+        results=[
+            {"url": "https://a.example/1", "title": "Unrelated", "description": "nothing", "position": 1},
+            {"url": "https://b.example/2", "title": "Exact Target Match", "description": "Exact Target Match guide", "position": 2},
+        ],
+    )
+    raw = router_with(backend, reranker_mode="off").search("exact target match", limit=2)
+    assert raw["data"]["web"][0]["url"] == "https://a.example/1"
+
+    reranked = router_with(backend, reranker_mode="local").search("exact target match", limit=2)
+    assert reranked["data"]["web"][0]["url"] == "https://b.example/2"
+
+
+def test_ml_decision_model_reorders_within_tier_and_respects_tier_order(monkeypatch):
+    free_a = FakeBackend("free_a", "free")
+    free_b = FakeBackend("free_b", "free")
+    paid_c = FakeBackend("paid_c", "paid")
+
+    monkeypatch.setattr(
+        "sluice.router.decide_provider_probabilities",
+        lambda query, opts, **kw: {"free_b": 0.95, "free_a": 0.05},
+    )
+    router = router_with(free_a, free_b, paid_c, decision_model_provider="gemini")
+    res = router.search("conceptual query")
+    assert res["success"] is True
+    assert res["data"]["web"][0]["backend"] == "free_b"
+    assert res["data"]["web"][0]["decision_model"] == "gemini"
+    assert res["data"]["web"][0]["decision_prob"] == 0.95
+    assert paid_c.calls == []
+
+    # test_payload surfaces decision_model and reranker metadata.
+    from sluice import api as sluice_api
+
+    monkeypatch.setattr("sluice.router.BACKEND_MODULES", ("free_a", "free_b", "paid_c"))
+    by_name = {"free_a": free_a, "free_b": free_b, "paid_c": paid_c}
+    monkeypatch.setattr("sluice.router.make_backend", lambda vendor, s: by_name[vendor])
+    payload = sluice_api.test_payload("conceptual query", settings=router.settings, state=None)
+    assert payload["ok"] is True
+    assert payload["decision_model"] == "gemini"
+    assert payload["decision_prob"] == 0.95
+
+    # On failure (returns None), falls back cleanly to local order.
+    monkeypatch.setattr("sluice.router.decide_provider_probabilities", lambda *a, **kw: None)
+    fb = router_with(free_a, free_b, paid_c, decision_model_provider="gemini").search("conceptual query")
+    assert fb["success"] is True

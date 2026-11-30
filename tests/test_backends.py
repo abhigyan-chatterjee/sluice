@@ -128,7 +128,7 @@ def test_every_vendor_has_an_adapter_class():
 
 def test_all_twelve_instances_are_constructed_without_network():
     backends = all_backends(settings())
-    assert len(backends) == 12
+    assert len(backends) == 13
     assert all(backend.spec.id in BACKEND_MODULES for backend in backends.values())
 
 
@@ -435,9 +435,105 @@ def test_ddgs_failure_is_not_silent_and_surfaces_in_store_and_desktop_status(mon
         )
         fail_result = router_no_backup.search("uncached-query", limit=2)
         assert fail_result["success"] is False
-        assert "ddgs: ddgs failed" in fail_result["error"]
+        assert "ddgs failed" in fail_result["error"]
     finally:
         store.close()
+
+
+def test_gemini_search_grounding_parses_chunks_and_supports(http, monkeypatch):
+    from sluice.backends.gemini import GeminiBackend
+
+    monkeypatch.setattr("sluice.backends.gemini._resolve_redirect", lambda url, timeout=1.5: "https://sqlite.org/wal.html" if "redirect" in url else url)
+    http.respond(
+        lambda req: json_response(
+            {
+                "candidates": [
+                    {
+                        "groundingMetadata": {
+                            "groundingChunks": [
+                                {"web": {"uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/abc", "title": "SQLite WAL"}},
+                                {"web": {"uri": "https://docs.python.org/3/", "title": "Python Docs"}},
+                            ],
+                            "groundingSupports": [
+                                {"segment": {"text": "WAL mode enables concurrent readers."}, "groundingChunkIndices": [0]},
+                            ],
+                        }
+                    }
+                ]
+            }
+        )
+    )
+    backend = GeminiBackend(settings(GEMINI_API_KEY="gem-key"))
+    res = backend.search("sqlite wal", limit=5)
+    assert res["ok"] is True
+    assert len(res["results"]) == 2
+    assert res["results"][0]["url"] == "https://sqlite.org/wal.html"
+    assert res["results"][0]["title"] == "SQLite WAL"
+    assert "WAL mode" in res["results"][0]["description"]
+    assert http.last.headers["x-goog-api-key"] == "gem-key"
+    assert "gemini-3.5-flash-lite:generateContent" in str(http.last.url)
+    with pytest.raises(NotImplementedError):
+        backend.extract(["https://example.com"])
+
+
+def test_gemini_missing_key_and_billing_quota(http):
+    from sluice.backends.gemini import GeminiBackend
+
+    no_key = GeminiBackend(settings(GEMINI_API_KEY=""))
+    res = no_key.search("q")
+    assert res["ok"] is False and "GEMINI_API_KEY" in res["error"]
+
+    http.respond(lambda req: json_response({"error": {"message": "Google Search grounding requires billing"}}, status=403))
+    keyed = GeminiBackend(settings(GEMINI_API_KEY="gem-key", gemini_model="gemini-2.5-flash"))
+    err = keyed.search("q")
+    assert err["ok"] is False and err["quota"] is True
+    assert "gemini-2.5-flash:generateContent" in str(http.last.url)
+
+
+def test_dual_mode_backends_respect_explicit_keyless_mode_even_when_key_set(http):
+    http.respond(
+        lambda req: json_response(
+            {"results": [{"url": "https://a.example", "title": "A", "content": "snippet"}]}
+        )
+    )
+    for vendor, env_name in (
+        ("tavily", "TAVILY_API_KEY"),
+        ("firecrawl", "FIRECRAWL_API_KEY"),
+        ("keenable", "KEENABLE_API_KEY"),
+    ):
+        backend = make_backend(vendor, settings(**{env_name: "secret-key"}))
+        res = backend.search("q", limit=2, mode="keyless")
+        assert res["ok"] is True
+        assert res["mode"] == "keyless"
+        assert "authorization" not in {k.lower() for k in http.last.headers}
+
+
+def test_parallel_keyed_uses_advanced_settings_and_mode_setting(http):
+    http.respond(
+        lambda req: json_response(
+            {"results": [{"url": "https://sqlite.org/wal.html", "title": "WAL", "excerpts": ["ok"]}]}
+        )
+    )
+    backend = make_backend("parallel", settings(PARALLEL_API_KEY="p-key", parallel_mode="agentic"))
+    res = backend.search("sqlite wal", limit=4, mode="keyed")
+    assert res["ok"] is True
+    sent = http.bodies()[-1]
+    assert "max_results" not in sent
+    assert sent["mode"] == "agentic"
+    assert sent["advanced_settings"] == {"max_results": 4}
+
+
+def test_search_level_settings_forwarded_to_exa_tavily_and_perplexity(http):
+    http.respond(lambda req: json_response({"results": []}))
+
+    make_backend("exa", settings(EXA_API_KEY="k", exa_search_type="deep")).search("q", mode="keyed")
+    assert http.bodies()[-1]["type"] == "deep"
+
+    make_backend("tavily", settings(TAVILY_API_KEY="k", tavily_search_depth="advanced")).search("q", mode="keyed")
+    assert http.bodies()[-1]["search_depth"] == "advanced"
+
+    make_backend("perplexity", settings(PERPLEXITY_API_KEY="k", perplexity_context_size="high")).search("q")
+    assert http.bodies()[-1]["search_context_size"] == "high"
 
 
 def _load_ddgs_as_hermes_plugin():

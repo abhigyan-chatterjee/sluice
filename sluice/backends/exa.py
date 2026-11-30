@@ -58,10 +58,19 @@ class ExaBackend(Backend):
         limit: int = 5,
         *,
         freshness: str | None = None,
+        mode: str | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         safe_limit = max(1, min(int(limit), 20))
         effective = call_timeout(kwargs, DEFAULT_SEARCH_TIMEOUT)
+        if mode == "keyless":
+            return self._search_keyless(query, safe_limit, effective)
+        if mode == "keyed":
+            if not self.key:
+                from ._http import missing_key_message
+
+                return failure(missing_key_message("EXA_API_KEY", "exa"), kind="config")
+            return self._search_keyed(query, safe_limit, effective)
         if self.key:
             return self._search_keyed(query, safe_limit, effective)
         return self._search_keyless(query, safe_limit, effective)
@@ -81,6 +90,11 @@ class ExaBackend(Backend):
                 "out_of_credit": False, "retry_after": None, "status": 200, "kind": "ok",
                 "mode": "keyless"}
 
+    @property
+    def search_type(self) -> str:
+        raw = str(self.settings.get("exa_search_type") or "auto").strip().lower()
+        return raw if raw in ("auto", "fast", "instant", "neural", "keyword", "deep") else "auto"
+
     def _search_keyed(self, query: str, limit: int, timeout: float = DEFAULT_SEARCH_TIMEOUT) -> dict[str, Any]:
         data, error = request_json(
             "POST",
@@ -90,7 +104,7 @@ class ExaBackend(Backend):
             json_body={
                 "query": query,
                 "numResults": limit,
-                "type": "auto",
+                "type": self.search_type,
                 "contents": {"highlights": True},
             },
             timeout=timeout,
@@ -115,8 +129,18 @@ class ExaBackend(Backend):
 
     # ── extract ─────────────────────────────────────────────────────────────────
 
-    def extract(self, urls: Sequence[str], **kwargs: Any) -> list[dict[str, Any]]:
+    def extract(
+        self, urls: Sequence[str], *, mode: str | None = None, **kwargs: Any
+    ) -> list[dict[str, Any]]:
         targets = [str(url) for url in urls]
+        if mode == "keyless":
+            return self._extract_keyless(targets)
+        if mode == "keyed":
+            if not self.key:
+                from ._http import missing_key_message
+
+                return [extract_error(url, missing_key_message("EXA_API_KEY", "exa")) for url in targets]
+            return self._extract_keyed(targets)
         if self.key:
             return self._extract_keyed(targets)
         return self._extract_keyless(targets)

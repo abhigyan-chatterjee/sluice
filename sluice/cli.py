@@ -32,6 +32,8 @@ from .manage import (
     run_config_set,
     setup_routes,
     start_install_job,
+    start_llamacpp_server,
+    stop_llamacpp_server,
 )
 from .store import open_store
 
@@ -108,7 +110,7 @@ def _print_rows(rows: Sequence[Mapping[str, Any]]) -> None:
 def _cmd_doctor(args: argparse.Namespace) -> int:
     settings = _settings()
     registry = specs()
-    print(f"Sluice {__version__} — 12 backends, free first")
+    print(f"Sluice {__version__} — {len(BACKEND_MODULES)} backends, free first")
     print(f"tier order: {settings['tier_order']}   keyless: {'on' if settings['keyless_enabled'] else 'off'}")
     if settings.get("searxng_url_error"):
         print(f"SEARXNG_URL: {settings['searxng_url_error']}")
@@ -348,6 +350,70 @@ def _cmd_install(args: argparse.Namespace) -> int:
     return 0
 
 
+# ── handoffs ──────────────────────────────────────────────────────────────────
+
+
+def _cmd_handoffs(args: argparse.Namespace) -> int:
+    settings = _settings()
+    store = _store(settings)
+    try:
+        cont = getattr(args, "continue_id", None)
+        dismiss = getattr(args, "dismiss_id", None)
+        if cont:
+            updated = store.resolve_handoff(cont, action="continue")
+            if updated is None:
+                print(f"sluice-search: no handoff {cont!r}", file=sys.stderr)
+                return 1
+            print(f"continued handoff {cont} ({updated['url']})")
+            return 0
+        if dismiss:
+            updated = store.resolve_handoff(dismiss, action="dismiss")
+            if updated is None:
+                print(f"sluice-search: no handoff {dismiss!r}", file=sys.stderr)
+                return 1
+            print(f"dismissed handoff {dismiss} ({updated['url']})")
+            return 0
+        pending = store.list_handoffs("pending")
+        if not pending:
+            print("no pending handoffs")
+            return 0
+        for row in pending:
+            print(f"{row['id']}  [{row['block_class']}]  {row['url']}")
+        return 0
+    finally:
+        store.close()
+
+
+def _cmd_llamacpp(args: argparse.Namespace) -> int:
+    settings = _settings()
+    action = str(getattr(args, "llamacpp_action", "status") or "status")
+    kind = str(getattr(args, "llamacpp_kind", "reranker") or "reranker")
+    if action == "status":
+        det = detect(settings=settings)
+        src = det.details.get("llamacpp_source") or "missing"
+        path = det.details.get("llamacpp_binary") or "not found"
+        print(f"binary:   {src} ({path})")
+        print(f"reranker: {'up' if det.llamacpp_reranker else 'down'} ({det.details.get('reranker_llamacpp_url', '')})")
+        print(f"decision: {'up' if det.llamacpp_decision else 'down'} ({settings.get('decision_local_url', '')})")
+        return 0
+    if action == "start":
+        try:
+            res = start_llamacpp_server(kind, settings)
+            print(f"started llama.cpp {kind} (pid {res['pid']})")
+            return 0
+        except Exception as exc:  # noqa: BLE001
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+    if action == "stop":
+        res = stop_llamacpp_server(kind)
+        if not res.get("stopped"):
+            print(f"error: {res.get('error') or 'not running'}", file=sys.stderr)
+            return 1
+        print(f"stopped llama.cpp {kind} (pid {res.get('pid')})")
+        return 0
+    return 2
+
+
 # ── parser and dispatch ────────────────────────────────────────────────────────
 
 _HANDLERS = {
@@ -358,6 +424,8 @@ _HANDLERS = {
     "test": _cmd_test,
     "cache": _cmd_cache_clear,
     "install": _cmd_install,
+    "handoffs": _cmd_handoffs,
+    "llamacpp": _cmd_llamacpp,
 }
 
 
@@ -398,6 +466,14 @@ def _add_subcommands(parser: argparse.ArgumentParser) -> None:
         choices=INSTALL_TARGETS,
         help="What to install (always an explicit action, never automatic)",
     )
+
+    handoffs = subs.add_parser("handoffs", help="List or resolve pending human-in-the-loop handoffs")
+    handoffs.add_argument("--continue", dest="continue_id", metavar="<id>", help="Mark handoff complete and clear negative cache")
+    handoffs.add_argument("--dismiss", dest="dismiss_id", metavar="<id>", help="Dismiss a pending handoff")
+
+    lcpp = subs.add_parser("llamacpp", help="Manage local llama.cpp reranker and decision servers")
+    lcpp.add_argument("llamacpp_action", choices=("status", "start", "stop"), help="Action to run")
+    lcpp.add_argument("llamacpp_kind", nargs="?", default="reranker", choices=("reranker", "decision"), help="Which local server")
 
 
 def build_parser() -> argparse.ArgumentParser:

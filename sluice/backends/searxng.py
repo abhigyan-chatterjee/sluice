@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from typing import Any, Sequence
 
-from . import Backend, BackendSpec
+from . import Backend, BackendSlot, BackendSpec
 from ._http import call_timeout, failure, request_json, search_row
 
 SPEC = BackendSpec(
@@ -44,6 +44,20 @@ class SearxngBackend(Backend):
     @property
     def base_url(self) -> str:
         return str(self.settings.get("searxng_url") or "").strip().rstrip("/")
+
+    def slots(self, plan: str = "paid") -> list[BackendSlot]:
+        error = str(self.settings.get("searxng_url_error") or "").strip()
+        local_ok = bool(self.base_url) and not error
+        return [
+            BackendSlot(
+                slot_id="searxng:local",
+                vendor="searxng",
+                mode="local",
+                tier="local",
+                available=local_ok,
+                missing=self.missing_message() if not local_ok else "",
+            )
+        ]
 
     def search(
         self,

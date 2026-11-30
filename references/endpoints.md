@@ -35,6 +35,7 @@ Conventions used by every adapter:
 | xai | yes | no | LLM-mediated, fragile |
 | deepseek | yes | yes | paid, 128-char query cap |
 | tinyfish | yes | no | paid, source-only results |
+| gemini | yes | no | Google Search grounding via `generateContent` |
 
 ## searxng
 
@@ -182,6 +183,15 @@ Headers always include `X-Keenable-Title: hermes-agent` (mandatory).
 - Response `results[]` with `url`, `title`, `snippet`, optional `date`, `site_name`,
   `publisher`, `position`; plus `total_results` and `page` in metadata.
 - `401 {"error_code":"INVALID_API_KEY"}` means a bad key. Search only.
+
+## gemini
+
+- Key `GEMINI_API_KEY`, header `x-goog-api-key: <key>`, base
+  `https://generativelanguage.googleapis.com` (override `GEMINI_BASE_URL`).
+- Model: `gemini-3.5-flash-lite` by default (`gemini_model` / `GEMINI_SEARCH_MODEL`).
+- Search `POST /v1beta/models/{model}:generateContent` with `tools: [{"googleSearch": {}}]`.
+- Response `candidates[0].groundingMetadata.groundingChunks[].web` (`uri`, `title`) and
+  `groundingSupports[]` snippets. Search only.
 
 ## Failure message contract
 

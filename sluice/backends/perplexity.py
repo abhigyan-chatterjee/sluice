@@ -77,6 +77,11 @@ class PerplexityBackend(Backend):
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self.key}", "Content-Type": "application/json"}
 
+    @property
+    def context_size(self) -> str:
+        raw = str(self.settings.get("perplexity_context_size") or "low").strip().lower()
+        return raw if raw in ("low", "medium", "high") else "low"
+
     def search(
         self,
         query: str,
@@ -98,7 +103,7 @@ class PerplexityBackend(Backend):
             json_body={
                 "query": query,
                 "max_results": safe_limit,
-                "search_context_size": "low",
+                "search_context_size": self.context_size,
             },
             timeout=effective,
         )

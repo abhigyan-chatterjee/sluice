@@ -24,6 +24,7 @@ from __future__ import annotations
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -40,9 +41,51 @@ CONFIG_SET_TIMEOUT_SECONDS = 10
 _CHILD_ENV_KEYS: tuple[str, ...] = (
     "PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "PYTHONPATH",
     "SYSTEMROOT", "TMPDIR", "TEMP", "TMP",
+    "XDG_CACHE_HOME", "LLAMA_CACHE",
     "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
     "http_proxy", "https_proxy", "all_proxy", "no_proxy",
 )
+
+_LLAMACPP_LOCK = threading.Lock()
+_LLAMACPP_PROCS: dict[str, subprocess.Popen[Any]] = {}
+_CAMOFOX_LOCK = threading.Lock()
+_CAMOFOX_PROCS: dict[str, subprocess.Popen[Any]] = {}
+
+
+def _last_log_error(log_file: Path) -> str:
+    """Return the most recent error line from *log_file*, or ``''``."""
+    try:
+        if not log_file.is_file():
+            return ""
+        data = log_file.read_bytes()[-4096:].decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+    markers = (" E ", "failed", "error:", "Error:", "EADDRINUSE", "Status: 416")
+    for line in reversed(data.splitlines()):
+        cleaned = line.strip()
+        if cleaned and any(marker in cleaned for marker in markers):
+            return cleaned[:220]
+    return ""
+
+
+def _clear_corrupt_hf_partial(model_repo: str) -> None:
+    """Remove truncated Hugging Face ``.downloadInProgress`` blobs for *model_repo*."""
+    repo = str(model_repo or "").strip()
+    if "/" not in repo:
+        return
+    org, name = repo.split("/", 1)
+    if not org or not name:
+        return
+    hf_home = Path(os.environ.get("HF_HOME") or (Path.home() / ".cache" / "huggingface")).expanduser()
+    blobs_dir = hf_home / "hub" / f"models--{org}--{name}" / "blobs"
+    try:
+        for entry in blobs_dir.glob("*.downloadInProgress"):
+            try:
+                entry.unlink(missing_ok=True)
+            except OSError:
+                pass
+    except OSError:
+        pass
 
 
 def _minimal_child_env() -> dict[str, str]:
@@ -57,7 +100,7 @@ CONFIG_ROUTES: dict[str, str] = {
 }
 
 #: Install targets ``hermes sluice-search install`` accepts (PLAN.md:123).
-INSTALL_TARGETS: tuple[str, ...] = ("playwright", "camofox", "browserbase")
+INSTALL_TARGETS: tuple[str, ...] = ("playwright", "camofox", "browserbase", "llamacpp")
 
 #: A browser download can be slow; the job timeout is generous but finite.
 INSTALL_TIMEOUT_SECONDS = 1800
@@ -71,13 +114,21 @@ CAMOFOX_IMAGE = (
 )
 CAMOFOX_NPM_PACKAGE = "@askjo/camofox-browser@1.19.0"
 
-#: Packaged Chromium builds Hermes or the OS may ship. ``shutil.which`` decides presence.
+#: Packaged Chromium-family builds Hermes or the OS may ship. ``shutil.which`` decides presence.
 CHROMIUM_BINARIES: tuple[str, ...] = (
     "google-chrome",
     "google-chrome-stable",
     "chromium",
     "chromium-browser",
     "chrome",
+    "brave-browser",
+    "brave",
+    "microsoft-edge",
+    "microsoft-edge-stable",
+    "vivaldi",
+    "vivaldi-stable",
+    "opera",
+    "helium",
 )
 
 #: Package managers that can run the camofox server as a detached container, in PLAN order.
@@ -93,6 +144,10 @@ class Detection:
     playwright_chromium: bool | None = None
     browserbase_key: bool | None = None
     packaged_chromium: bool | None = None
+    cdp_server: bool | None = None
+    llamacpp_binary: bool | None = None
+    llamacpp_reranker: bool | None = None
+    llamacpp_decision: bool | None = None
     details: Mapping[str, str] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
@@ -102,6 +157,10 @@ class Detection:
             "playwright_chromium": self.playwright_chromium,
             "browserbase_key": self.browserbase_key,
             "packaged_chromium": self.packaged_chromium,
+            "cdp_server": self.cdp_server,
+            "llamacpp_binary": self.llamacpp_binary,
+            "llamacpp_reranker": self.llamacpp_reranker,
+            "llamacpp_decision": self.llamacpp_decision,
             "details": dict(self.details),
         }
 
@@ -156,8 +215,8 @@ def _playwright_chromium_dir() -> Path | None:
     return None
 
 
-def _default_http_get(url: str, timeout: float) -> dict[str, Any] | None:
-    """GET a JSON object; ``None`` on any non-200, non-JSON or transport failure."""
+def _default_http_get_json(url: str, timeout: float) -> Any:
+    """GET a JSON payload (dict or list); ``None`` on any non-200 or transport failure."""
     try:
         import httpx
     except ModuleNotFoundError:
@@ -167,9 +226,14 @@ def _default_http_get(url: str, timeout: float) -> dict[str, Any] | None:
             response = client.get(url)
         if response.status_code != 200:
             return None
-        payload = response.json()
+        return response.json()
     except Exception:  # noqa: BLE001 - a health probe must never raise
         return None
+
+
+def _default_http_get(url: str, timeout: float) -> dict[str, Any] | None:
+    """GET a JSON object; ``None`` on any non-200, non-JSON or transport failure."""
+    payload = _default_http_get_json(url, timeout)
     return payload if isinstance(payload, dict) else None
 
 
@@ -187,6 +251,154 @@ def camofox_health(
     return bool(payload.get("ok"))
 
 
+_INTERNAL_TAB_SCHEMES: tuple[str, ...] = (
+    "chrome://",
+    "chrome-extension://",
+    "edge://",
+    "brave://",
+    "vivaldi://",
+    "opera://",
+    "devtools://",
+    "about:",
+    "view-source:",
+)
+
+
+def cdp_version(
+    url: str,
+    *,
+    http_get: Callable[[str, float], Any] | None = None,
+    timeout: float = 2.0,
+) -> dict[str, Any] | None:
+    """``GET {url}/json/version`` when a CDP browser answers with version metadata."""
+    base = (url or "").rstrip("/")
+    if not base:
+        return None
+    getter = http_get or _default_http_get_json
+    payload = getter(base + "/json/version", timeout)
+    if not isinstance(payload, dict):
+        return None
+    if not (payload.get("Browser") or payload.get("webSocketDebuggerUrl")):
+        return None
+    return payload
+
+
+def cdp_health(
+    url: str,
+    *,
+    http_get: Callable[[str, float], Any] | None = None,
+    timeout: float = 2.0,
+) -> bool:
+    """``GET {url}/json/version`` reports ``Browser`` or ``webSocketDebuggerUrl``."""
+    return cdp_version(url, http_get=http_get, timeout=timeout) is not None
+
+
+def cdp_list_tabs(
+    url: str,
+    *,
+    http_get: Callable[[str, float], Any] | None = None,
+    timeout: float = 2.0,
+) -> list[dict[str, str]]:
+    """``GET {url}/json/list`` filtered to user http(s) page tabs."""
+    base = (url or "").rstrip("/")
+    if not base:
+        return []
+    getter = http_get or _default_http_get_json
+    payload = getter(base + "/json/list", timeout)
+    if not isinstance(payload, list):
+        return []
+    tabs: list[dict[str, str]] = []
+    for entry in payload:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("type") != "page":
+            continue
+        tab_url = str(entry.get("url") or "").strip()
+        lowered = tab_url.lower()
+        if not (lowered.startswith("http://") or lowered.startswith("https://")):
+            continue
+        if any(lowered.startswith(scheme) for scheme in _INTERNAL_TAB_SCHEMES):
+            continue
+        tabs.append(
+            {
+                "id": str(entry.get("id") or ""),
+                "title": str(entry.get("title") or "").strip() or tab_url,
+                "url": tab_url,
+            }
+        )
+    return tabs
+
+
+def llamacpp_health(
+    url: str,
+    *,
+    http_get: Callable[[str, float], Any] | None = None,
+    timeout: float = 1.5,
+) -> bool:
+    """``GET {url}/health`` reports ``status: "ok"`` or ``ok: true``."""
+    base = (url or "").rstrip("/")
+    if not base:
+        return False
+    getter = http_get or _default_http_get_json
+    payload = getter(base + "/health", timeout)
+    if not isinstance(payload, dict):
+        return False
+    return payload.get("status") == "ok" or bool(payload.get("ok"))
+
+
+def find_llamacpp_binary(
+    *,
+    home: Path | None = None,
+    which: Callable[[str], str | None] | None = None,
+    data_dir: Path | None = None,
+) -> tuple[str | None, str]:
+    """Locate ``llama-server`` in priority order: Hermes -> system PATH -> Sluice."""
+    which = which or shutil.which
+    # 1. Hermes' built-in tools directory (~/.hermes/tools/llamacpp-*/llama-server)
+    tools_roots = [(home or hermes_home()) / "tools"]
+    if home is None:
+        default_tools = Path.home() / ".hermes" / "tools"
+        if default_tools not in tools_roots:
+            tools_roots.append(default_tools)
+    for tools_dir in tools_roots:
+        try:
+            subdirs = sorted(
+                (p for p in tools_dir.iterdir() if p.is_dir() and "llamacpp" in p.name.lower()),
+                reverse=True,
+            )
+        except OSError:
+            subdirs = []
+        for sub in subdirs:
+            for name in ("llama-server", "llama-server.exe", "llama"):
+                cand = sub / name
+                if cand.is_file() and os.access(cand, os.X_OK):
+                    return str(cand), "hermes"
+
+    # 2. System PATH
+    for name in ("llama-server", "llama"):
+        found = which(name)
+        if found:
+            return found, "system"
+
+    # 3. Sluice's own plugin-data fallback install
+    try:
+        from .config import plugin_data_dir
+
+        s_dir = Path(data_dir or plugin_data_dir()) / "llamacpp"
+    except Exception:  # noqa: BLE001
+        s_dir = None
+    if s_dir is not None:
+        for cand in (
+            s_dir / "llama-server",
+            s_dir / "llama-server.exe",
+            s_dir / "bin" / "llama-server",
+            s_dir / "llama",
+        ):
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand), "sluice"
+    return None, ""
+
+
 def detect(
     *,
     settings: Mapping[str, Any] | None = None,
@@ -194,6 +406,7 @@ def detect(
     which: Callable[[str], str | None] | None = None,
     http_get: Callable[[str, float], dict[str, Any] | None] | None = None,
     health_timeout: float = 2.0,
+    data_dir: Path | None = None,
 ) -> Detection:
     """Probe every browser engine without side effects. Injectable for tests."""
     which = which or shutil.which
@@ -207,9 +420,75 @@ def detect(
         from .config import load_settings
 
         settings = load_settings()
+    lcpp_data_dir = data_dir if data_dir is not None else ((home / "plugin-data" / "sluice-search") if home is not None else None)
     url = str(settings.get("camofox_url") or settings.get("CAMOFOX_URL") or "http://localhost:9377")
     details["camofox_url"] = url
-    server_ok = camofox_health(url, http_get=http_get, timeout=health_timeout)
+    camofox_state = camofox_process_state(
+        url,
+        home=home,
+        data_dir=lcpp_data_dir,
+        http_get=http_get,
+        timeout=health_timeout,
+    )
+    server_ok = bool(camofox_state["ready"])
+    details["camofox_state"] = str(camofox_state["state"])
+    details["camofox_installed"] = "true" if camofox_state["installed"] else "false"
+    if camofox_state["pid"] is not None:
+        details["camofox_pid"] = str(camofox_state["pid"])
+    if camofox_state.get("last_error"):
+        details["camofox_error"] = str(camofox_state["last_error"])
+
+    cdp_url = str(settings.get("cdp_url") or "").strip()
+    cdp_ok = False
+    if cdp_url:
+        details["cdp_url"] = cdp_url
+        ver = cdp_version(cdp_url, http_get=http_get, timeout=health_timeout)
+        cdp_ok = ver is not None
+        if ver and ver.get("Browser"):
+            details["cdp_browser"] = str(ver["Browser"])
+
+    llama_bin, llama_source = find_llamacpp_binary(home=home, which=which)
+    if llama_bin:
+        details["llamacpp_binary"] = llama_bin
+        details["llamacpp_source"] = llama_source
+
+    rerank_lcpp_url = str(settings.get("reranker_llamacpp_url") or "").strip()
+    if rerank_lcpp_url:
+        details["reranker_llamacpp_url"] = rerank_lcpp_url
+    rerank_probe = bool(rerank_lcpp_url and str(settings.get("reranker_mode") or "local").strip().lower() == "llamacpp")
+    rerank_state = llamacpp_process_state(
+        "reranker",
+        rerank_lcpp_url,
+        data_dir=lcpp_data_dir,
+        http_get=http_get,
+        timeout=health_timeout,
+        probe_health=rerank_probe,
+    )
+    details["llamacpp_reranker_state"] = str(rerank_state["state"])
+    if rerank_state["pid"] is not None:
+        details["llamacpp_reranker_pid"] = str(rerank_state["pid"])
+    if rerank_probe and rerank_state.get("last_error"):
+        details["llamacpp_reranker_error"] = str(rerank_state["last_error"])
+    rerank_lcpp_ok = bool(rerank_state["ready"])
+
+    dec_local_url = str(settings.get("decision_local_url") or "").strip()
+    dec_probe = bool(dec_local_url and str(settings.get("decision_model_provider") or "off").strip().lower() == "llamacpp")
+    if dec_probe:
+        details["decision_local_url"] = dec_local_url
+    dec_state = llamacpp_process_state(
+        "decision",
+        dec_local_url,
+        data_dir=lcpp_data_dir,
+        http_get=http_get,
+        timeout=health_timeout,
+        probe_health=dec_probe,
+    )
+    details["llamacpp_decision_state"] = str(dec_state["state"])
+    if dec_state["pid"] is not None:
+        details["llamacpp_decision_pid"] = str(dec_state["pid"])
+    if dec_probe and dec_state.get("last_error"):
+        details["llamacpp_decision_error"] = str(dec_state["last_error"])
+    dec_local_ok = bool(dec_state["ready"])
 
     playwright_dir = _playwright_chromium_dir()
     if playwright_dir is not None:
@@ -230,6 +509,10 @@ def detect(
         playwright_chromium=playwright_dir is not None,
         browserbase_key=browserbase,
         packaged_chromium=bool(details.get("packaged_chromium")),
+        cdp_server=cdp_ok,
+        llamacpp_binary=llama_bin is not None,
+        llamacpp_reranker=rerank_lcpp_ok,
+        llamacpp_decision=dec_local_ok,
         details=details,
     )
 
@@ -417,6 +700,33 @@ def install_plan(
     if target not in INSTALL_TARGETS:
         raise KeyError(f"unknown install target {target!r}; expected one of {list(INSTALL_TARGETS)}")
     which = which or shutil.which
+    if target == "llamacpp":
+        existing, source = find_llamacpp_binary(home=home, which=which)
+        if existing:
+            return {
+                "target": target,
+                "supported": False,
+                "commands": [],
+                "next": "hermes sluice-search llamacpp start reranker",
+                "note": f"Reusing existing llama.cpp ({source}): {existing}",
+            }
+        brew = which("brew")
+        if brew:
+            return {
+                "target": target,
+                "supported": True,
+                "commands": [[brew, "install", "llama.cpp"]],
+                "next": "hermes sluice-search llamacpp start reranker",
+                "note": "Installs llama.cpp via Homebrew.",
+            }
+        return {
+            "target": target,
+            "supported": True,
+            "commands": [[sys.executable, "-m", "sluice.llamacpp_install"]],
+            "next": "hermes sluice-search llamacpp start reranker",
+            "note": "Downloads prebuilt llama.cpp binaries into Sluice's plugin data directory.",
+        }
+
     if target == "playwright":
         return {
             "target": target,
@@ -530,6 +840,30 @@ def start_install_job(
             "note": plan["note"],
             "next": plan["next"],
         }
+    try:
+        recent = store.list_jobs(limit=20)
+    except Exception:  # noqa: BLE001
+        recent = []
+    existing = next(
+        (
+            j
+            for j in recent
+            if j.get("kind") == "install"
+            and j.get("target") == target
+            and j.get("status") in ("queued", "running")
+        ),
+        None,
+    )
+    if existing is not None:
+        return {
+            "started": False,
+            "already_running": True,
+            "target": target,
+            "job": existing,
+            "commands": [list(command) for command in plan["commands"]],
+            "note": f"{target} install is already running.",
+            "next": plan["next"],
+        }
     command_line = " && ".join(shlex.join(list(command)) for command in plan["commands"])
     job_id = store.create_job("install", target, command=command_line, status="queued")
     run = runner or _default_install_runner
@@ -553,10 +887,164 @@ def start_install_job(
     }
 
 
-def stop_camofox(
-    *, which: Callable[[str], str | None] | None = None, runner: Callable[[Sequence[str]], tuple[int, str]] | None = None
+def camofox_npm_entry(home: Path | None = None) -> Path | None:
+    """Return the npm-installed ``camofox-browser.js`` entrypoint if present."""
+    entry = camofox_package_dir(home) / "node_modules" / "@askjo" / "camofox-browser" / "bin" / "camofox-browser.js"
+    return entry if entry.is_file() else None
+
+
+def camofox_process_state(
+    url: str = "http://localhost:9377",
+    *,
+    home: Path | None = None,
+    data_dir: Path | None = None,
+    http_get: Callable[[str, float], Any] | None = None,
+    timeout: float = 1.5,
 ) -> dict[str, Any]:
-    """Stop the container the install created. A no-op when no container runtime exists."""
+    """Return ``ready`` / ``starting`` / ``stopped`` state for Camofox."""
+    from .config import plugin_data_dir
+
+    root = Path(data_dir or plugin_data_dir())
+    pid_file = root / "camofox.pid"
+    log_file = root / "camofox.log"
+
+    tracked = _CAMOFOX_PROCS.get("camofox")
+    if tracked is not None and tracked.poll() is not None:
+        _CAMOFOX_PROCS.pop("camofox", None)
+        tracked = None
+
+    pid: int | None = None
+    if pid_file.is_file():
+        try:
+            pid = int(pid_file.read_text(encoding="utf-8").strip())
+        except (ValueError, OSError):
+            pid_file.unlink(missing_ok=True)
+            pid = None
+    if pid is None and tracked is not None:
+        pid = tracked.pid
+
+    if pid is not None and not _pid_is_alive(pid):
+        pid_file.unlink(missing_ok=True)
+        pid = None
+
+    ready = camofox_health(url, http_get=http_get, timeout=timeout)
+    installed = camofox_npm_entry(home) is not None
+    state = "ready" if ready else ("starting" if pid is not None else "stopped")
+    last_error = "" if (ready or pid is not None) else _last_log_error(log_file)
+    return {
+        "state": state,
+        "running": ready or (pid is not None),
+        "ready": ready,
+        "installed": installed,
+        "pid": pid,
+        "last_error": last_error,
+    }
+
+
+def start_camofox(
+    settings: Mapping[str, Any] | None = None,
+    *,
+    home: Path | None = None,
+    data_dir: Path | None = None,
+    which: Callable[[str], str | None] | None = None,
+) -> dict[str, Any]:
+    """Start the npm-installed Camofox server as a detached loopback process."""
+    from urllib.parse import urlsplit
+    from .config import plugin_data_dir
+
+    cfg = settings or {}
+    url = str(cfg.get("camofox_url") or cfg.get("CAMOFOX_URL") or "http://127.0.0.1:9377").strip()
+    root = Path(data_dir or plugin_data_dir())
+    root.mkdir(parents=True, exist_ok=True)
+    pid_file = root / "camofox.pid"
+    log_file = root / "camofox.log"
+
+    with _CAMOFOX_LOCK:
+        state = camofox_process_state(url, home=home, data_dir=root)
+        if state["running"]:
+            return {
+                "ok": True,
+                "already_running": True,
+                "state": state["state"],
+                "pid": state["pid"],
+                "url": url,
+                "log": str(log_file),
+            }
+
+        entry = camofox_npm_entry(home)
+        node = (which or shutil.which)("node")
+        if entry is None or not node:
+            return {
+                "ok": False,
+                "error": "camofox npm package or node not found; click Install Camofox first",
+            }
+
+        port = urlsplit(url).port or 9377
+        child_env = _minimal_child_env()
+        child_env["CAMOFOX_PORT"] = str(port)
+        child_env["CAMOFOX_BIND_HOST"] = "127.0.0.1"
+
+        with log_file.open("wb") as log_fh:
+            proc = subprocess.Popen(
+                [node, str(entry)],
+                cwd=str(camofox_package_dir(home)),
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                env=child_env,
+            )
+        _CAMOFOX_PROCS["camofox"] = proc
+        pid_file.write_text(str(proc.pid), encoding="utf-8")
+        return {
+            "ok": True,
+            "already_running": False,
+            "state": "starting",
+            "pid": proc.pid,
+            "url": url,
+            "log": str(log_file),
+        }
+
+
+def stop_camofox(
+    *,
+    which: Callable[[str], str | None] | None = None,
+    runner: Callable[[Sequence[str]], tuple[int, str]] | None = None,
+    data_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Stop the managed npm Camofox process if running, else stop the container."""
+    from .config import plugin_data_dir
+
+    root = Path(data_dir or plugin_data_dir())
+    pid_file = root / "camofox.pid"
+
+    with _CAMOFOX_LOCK:
+        proc = _CAMOFOX_PROCS.pop("camofox", None)
+        pid: int | None = None
+        if pid_file.is_file():
+            try:
+                pid = int(pid_file.read_text(encoding="utf-8").strip())
+            except (ValueError, OSError):
+                pid_file.unlink(missing_ok=True)
+        if pid is None and proc is not None:
+            pid = proc.pid
+        if pid is not None:
+            try:
+                os.killpg(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+            if proc is not None:
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
+            pid_file.unlink(missing_ok=True)
+            return {"stopped": True, "runtime": "npm", "pid": pid, "error": None}
+
     which = which or shutil.which
     runtime = next((found for name in CONTAINER_RUNTIMES if (found := which(name))), "")
     if not runtime:
@@ -591,5 +1079,250 @@ def render_detection(detection: Detection) -> str:
         + (f"  ({detection.details['packaged_chromium']})" if detection.details.get("packaged_chromium") else ""),
         f"browserbase key:      {mark(detection.browserbase_key)}",
     ]
+    if detection.details.get("cdp_url"):
+        browser_label = detection.details.get("cdp_browser")
+        suffix = f" · {browser_label}" if browser_label else ""
+        lines.append(
+            f"cdp browser:          {mark(detection.cdp_server)}  ({detection.details['cdp_url']}{suffix})"
+        )
+    if detection.llamacpp_binary is not None:
+        src = detection.details.get("llamacpp_source") or ""
+        path = detection.details.get("llamacpp_binary") or ""
+        extra = f"  ({src}: {path})" if src and path else ""
+        lines.append(f"llama.cpp binary:     {mark(detection.llamacpp_binary)}{extra}")
     return "\n".join(lines)
+
+
+def llamacpp_start_command(
+    kind: str,
+    settings: Mapping[str, Any],
+    *,
+    binary: str | None = None,
+) -> list[str]:
+    """Build the command to start a loopback ``llama.cpp`` reranker or decision server."""
+    if kind not in ("reranker", "decision"):
+        raise ValueError(f"unknown llamacpp server kind {kind!r}; expected reranker or decision")
+    bin_path = binary
+    if not bin_path:
+        bin_path, _ = find_llamacpp_binary()
+    if not bin_path:
+        raise FileNotFoundError("no llama.cpp binary found; run `hermes sluice-search install llamacpp`")
+
+    from urllib.parse import urlsplit
+
+    if kind == "reranker":
+        url = str(settings.get("reranker_llamacpp_url") or "http://127.0.0.1:9932")
+        model = str(settings.get("reranker_llamacpp_model") or "ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF").strip()
+        port = urlsplit(url).port or 9932
+        return [bin_path, "-hf", model, "--reranking", "--host", "127.0.0.1", "--port", str(port)]
+
+    url = str(settings.get("decision_local_url") or "http://127.0.0.1:9931")
+    model = str(settings.get("decision_model") or "LiquidAI/d1-2B-GGUF").strip()
+    port = urlsplit(url).port or 9931
+    sibling_llama = Path(bin_path).parent / "llama"
+    if sibling_llama.is_file() and os.access(sibling_llama, os.X_OK):
+        return [str(sibling_llama), "serve", "-hf", model, "--host", "127.0.0.1", "--port", str(port)]
+    return [bin_path, "-hf", model, "--host", "127.0.0.1", "--port", str(port)]
+
+
+def _pid_is_alive(pid: int) -> bool:
+    """Return True if *pid* is running and not a defunct/zombie process."""
+    if pid <= 0:
+        return False
+    for kind, proc in list(_LLAMACPP_PROCS.items()):
+        if proc.pid == pid:
+            if proc.poll() is not None:
+                _LLAMACPP_PROCS.pop(kind, None)
+                return False
+            return True
+    stat_path = Path(f"/proc/{pid}/stat")
+    try:
+        stat_text = stat_path.read_text(encoding="utf-8", errors="replace")
+        rparen = stat_text.rfind(")")
+        if rparen != -1:
+            rest = stat_text[rparen + 1 :].lstrip()
+            if rest and rest[0] in ("Z", "X"):
+                return False
+    except OSError:
+        pass
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _llamacpp_url_for_kind(kind: str, settings: Mapping[str, Any]) -> str:
+    if kind == "reranker":
+        return str(settings.get("reranker_llamacpp_url") or "http://127.0.0.1:9932").strip()
+    if kind == "decision":
+        return str(settings.get("decision_local_url") or "http://127.0.0.1:9931").strip()
+    raise ValueError(f"unknown llamacpp server kind {kind!r}; expected reranker or decision")
+
+
+def llamacpp_process_state(
+    kind: str,
+    url: str = "",
+    *,
+    data_dir: Path | None = None,
+    http_get: Callable[[str, float], Any] | None = None,
+    timeout: float = 1.5,
+    probe_health: bool = False,
+) -> dict[str, Any]:
+    """Return ``ready`` / ``starting`` / ``stopped`` state for a managed ``llama.cpp`` server."""
+    if kind not in ("reranker", "decision"):
+        raise ValueError(f"unknown llamacpp server kind {kind!r}; expected reranker or decision")
+    from .config import plugin_data_dir
+
+    root = Path(data_dir or plugin_data_dir())
+    pid_file = root / f"llamacpp-{kind}.pid"
+
+    tracked = _LLAMACPP_PROCS.get(kind)
+    if tracked is not None and tracked.poll() is not None:
+        _LLAMACPP_PROCS.pop(kind, None)
+        tracked = None
+
+    pid: int | None = None
+    if pid_file.is_file():
+        try:
+            pid = int(pid_file.read_text(encoding="utf-8").strip())
+        except (ValueError, OSError):
+            pid_file.unlink(missing_ok=True)
+            pid = None
+    if pid is None and tracked is not None:
+        pid = tracked.pid
+
+    if pid is not None and not _pid_is_alive(pid):
+        pid_file.unlink(missing_ok=True)
+        pid = None
+
+    ready = False
+    if url and (pid is not None or probe_health):
+        ready = llamacpp_health(url, http_get=http_get, timeout=timeout)
+
+    last_error = "" if (ready or pid is not None) else _last_log_error(root / f"llamacpp-{kind}.log")
+    if ready:
+        return {"state": "ready", "running": True, "ready": True, "pid": pid, "last_error": ""}
+    if pid is not None:
+        return {"state": "starting", "running": True, "ready": False, "pid": pid, "last_error": ""}
+    return {"state": "stopped", "running": False, "ready": False, "pid": None, "last_error": last_error}
+
+
+def start_llamacpp_server(
+    kind: str,
+    settings: Mapping[str, Any],
+    *,
+    data_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Start a detached local ``llama.cpp`` server (reranker or decision) on loopback."""
+    url = _llamacpp_url_for_kind(kind, settings)
+    from .config import plugin_data_dir
+
+    root = Path(data_dir or plugin_data_dir())
+    root.mkdir(parents=True, exist_ok=True)
+    pid_file = root / f"llamacpp-{kind}.pid"
+    log_file = root / f"llamacpp-{kind}.log"
+
+    with _LLAMACPP_LOCK:
+        state = llamacpp_process_state(kind, url, data_dir=root, probe_health=True)
+        if state["running"]:
+            return {
+                "ok": True,
+                "already_running": True,
+                "kind": kind,
+                "pid": state["pid"],
+                "state": state["state"],
+                "url": url,
+                "log": str(log_file),
+            }
+
+        try:
+            if log_file.is_file() and "Status: 416" in log_file.read_bytes()[-8192:].decode("utf-8", errors="replace"):
+                model_repo = (
+                    str(settings.get("reranker_llamacpp_model") or "ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF").strip()
+                    if kind == "reranker"
+                    else str(settings.get("decision_model") or "LiquidAI/d1-2B-GGUF").strip()
+                )
+                _clear_corrupt_hf_partial(model_repo)
+        except OSError:
+            pass
+
+        cmd = llamacpp_start_command(kind, settings)
+        child_env = _minimal_child_env()
+        if os.environ.get("HF_TOKEN"):
+            child_env["HF_TOKEN"] = os.environ["HF_TOKEN"]
+
+        with log_file.open("wb") as log_fh:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                env=child_env,
+            )
+        _LLAMACPP_PROCS[kind] = proc
+        pid_file.write_text(str(proc.pid), encoding="utf-8")
+        return {
+            "ok": True,
+            "already_running": False,
+            "kind": kind,
+            "pid": proc.pid,
+            "state": "starting",
+            "command": cmd,
+            "url": url,
+            "log": str(log_file),
+        }
+
+
+def stop_llamacpp_server(kind: str, *, data_dir: Path | None = None) -> dict[str, Any]:
+    """Stop a previously started ``llama.cpp`` server and its process group."""
+    if kind not in ("reranker", "decision"):
+        return {"ok": False, "stopped": False, "error": f"unknown llamacpp server kind {kind!r}"}
+    from .config import plugin_data_dir
+
+    root = Path(data_dir or plugin_data_dir())
+    pid_file = root / f"llamacpp-{kind}.pid"
+
+    with _LLAMACPP_LOCK:
+        proc = _LLAMACPP_PROCS.pop(kind, None)
+        pid: int | None = None
+        if pid_file.is_file():
+            try:
+                pid = int(pid_file.read_text(encoding="utf-8").strip())
+            except (ValueError, OSError) as exc:
+                pid_file.unlink(missing_ok=True)
+                if proc is None:
+                    return {"ok": False, "stopped": False, "error": f"invalid PID file: {exc}"}
+        if pid is None and proc is not None:
+            pid = proc.pid
+        if pid is None:
+            return {"ok": False, "stopped": False, "error": f"no running {kind} server"}
+
+        note: str | None = None
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            note = "already exited"
+        except PermissionError:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                note = "already exited"
+            except OSError as exc:
+                return {"ok": False, "stopped": False, "error": str(exc)}
+        except OSError as exc:
+            return {"ok": False, "stopped": False, "error": str(exc)}
+
+        if proc is not None:
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
+        pid_file.unlink(missing_ok=True)
+        out: dict[str, Any] = {"ok": True, "stopped": True, "kind": kind, "pid": pid}
+        if note:
+            out["note"] = note
+        return out
 

@@ -412,3 +412,235 @@ def test_hermes_home_honours_the_environment(monkeypatch, tmp_path):
     monkeypatch.delenv("HERMES_HOME")
     monkeypatch.setattr(manage.Path, "home", staticmethod(lambda: tmp_path / "home"))
     assert manage.hermes_home() == tmp_path / "home" / ".hermes"
+
+
+def test_find_llamacpp_binary_prefers_hermes_then_system_then_sluice(tmp_path):
+    hermes_tools = tmp_path / "hermes" / "tools" / "llamacpp-vulkan-1"
+    hermes_tools.mkdir(parents=True)
+    h_bin = hermes_tools / "llama-server"
+    h_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    h_bin.chmod(0o755)
+
+    sluice_dir = tmp_path / "data" / "llamacpp"
+    sluice_dir.mkdir(parents=True)
+    s_bin = sluice_dir / "llama-server"
+    s_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    s_bin.chmod(0o755)
+
+    found, src = manage.find_llamacpp_binary(
+        home=tmp_path / "hermes",
+        which=_which("llama-server"),
+        data_dir=tmp_path / "data",
+    )
+    assert found == str(h_bin) and src == "hermes"
+
+    found_sys, src_sys = manage.find_llamacpp_binary(
+        home=tmp_path / "empty_hermes",
+        which=_which("llama-server"),
+        data_dir=tmp_path / "data",
+    )
+    assert found_sys == "/usr/bin/llama-server" and src_sys == "system"
+
+    found_sl, src_sl = manage.find_llamacpp_binary(
+        home=tmp_path / "empty_hermes",
+        which=_which(),
+        data_dir=tmp_path / "data",
+    )
+    assert found_sl == str(s_bin) and src_sl == "sluice"
+
+
+def test_llamacpp_install_plan_and_start_command(tmp_path):
+    plan_missing = install_plan("llamacpp", which=_which(), home=tmp_path / "nohermes")
+    assert plan_missing["supported"] is True
+    assert "sluice.llamacpp_install" in " ".join(plan_missing["commands"][0])
+
+    hermes_tools = tmp_path / "hermes" / "tools" / "llamacpp-1"
+    hermes_tools.mkdir(parents=True)
+    h_bin = hermes_tools / "llama-server"
+    h_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    h_bin.chmod(0o755)
+    plan_reuse = install_plan("llamacpp", which=_which(), home=tmp_path / "hermes")
+    assert plan_reuse["supported"] is False
+    assert "Reusing existing llama.cpp (hermes)" in plan_reuse["note"]
+
+    cmd = manage.llamacpp_start_command(
+        "reranker",
+        {"reranker_llamacpp_url": "http://127.0.0.1:9932", "reranker_llamacpp_model": "ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF"},
+        binary="/opt/llama-server",
+    )
+    assert "--reranking" in cmd and "9932" in cmd
+
+
+def test_start_llamacpp_server_is_idempotent_while_starting_or_ready(tmp_path, monkeypatch):
+    hermes_tools = tmp_path / "hermes" / "tools" / "llamacpp-1"
+    hermes_tools.mkdir(parents=True)
+    h_bin = hermes_tools / "llama-server"
+    h_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    h_bin.chmod(0o755)
+
+    data_dir = tmp_path / "data"
+    spawned: list[list[str]] = []
+    alive = {"value": True}
+    health = {"ok": False}
+    killed_groups: list[tuple[int, int]] = []
+
+    class _FakeProc:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+
+        def poll(self):
+            return None if alive["value"] else 0
+
+        def wait(self, timeout=None):
+            return 0
+
+    def fake_popen(cmd, **kwargs):
+        spawned.append(list(cmd))
+        return _FakeProc(424242)
+
+    monkeypatch.setattr(manage, "find_llamacpp_binary", lambda **kw: (str(h_bin), "hermes"))
+    monkeypatch.setattr(manage.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(manage, "_pid_is_alive", lambda pid: alive["value"] and pid == 424242)
+    monkeypatch.setattr(manage, "llamacpp_health", lambda url, **kw: health["ok"])
+    monkeypatch.setattr(manage.os, "killpg", lambda pgid, sig: killed_groups.append((pgid, sig)))
+    manage._LLAMACPP_PROCS.clear()
+
+    settings = {"reranker_llamacpp_url": "http://127.0.0.1:9932", "reranker_mode": "llamacpp"}
+    first = manage.start_llamacpp_server("reranker", settings, data_dir=data_dir)
+    assert first["ok"] is True
+    assert first["already_running"] is False
+    assert first["pid"] == 424242
+    assert first["state"] == "starting"
+
+    # Second click while still starting must NOT spawn a second instance.
+    second = manage.start_llamacpp_server("reranker", settings, data_dir=data_dir)
+    assert second["ok"] is True
+    assert second["already_running"] is True
+    assert second["pid"] == 424242
+    assert second["state"] == "starting"
+    assert len(spawned) == 1
+
+    st_starting = manage.llamacpp_process_state("reranker", settings["reranker_llamacpp_url"], data_dir=data_dir)
+    assert st_starting == {"state": "starting", "running": True, "ready": False, "pid": 424242, "last_error": ""}
+
+    det_starting = detect(settings=settings, home=tmp_path / "hermes", which=_which(), http_get=_http(False), data_dir=data_dir)
+    assert det_starting.llamacpp_reranker is False
+    assert det_starting.details["llamacpp_reranker_state"] == "starting"
+    assert det_starting.details["llamacpp_reranker_pid"] == "424242"
+
+    # Once /health reports ready, state flips to ready and start stays idempotent.
+    health["ok"] = True
+    st_ready = manage.llamacpp_process_state("reranker", settings["reranker_llamacpp_url"], data_dir=data_dir)
+    assert st_ready == {"state": "ready", "running": True, "ready": True, "pid": 424242, "last_error": ""}
+    third = manage.start_llamacpp_server("reranker", settings, data_dir=data_dir)
+    assert third["already_running"] is True and third["state"] == "ready"
+    assert len(spawned) == 1
+
+    # Stopping kills the process group and removes the PID file.
+    stopped = manage.stop_llamacpp_server("reranker", data_dir=data_dir)
+    assert stopped["ok"] is True and stopped["stopped"] is True
+    assert killed_groups and killed_groups[0][0] == 424242
+    assert not (data_dir / "llamacpp-reranker.pid").exists()
+    alive["value"] = False
+    health["ok"] = False
+    st_stopped = manage.llamacpp_process_state("reranker", settings["reranker_llamacpp_url"], data_dir=data_dir)
+    assert st_stopped == {"state": "stopped", "running": False, "ready": False, "pid": None, "last_error": ""}
+
+
+def test_start_install_job_deduplicates_in_flight(store):
+    existing_id = store.create_job("install", "playwright", command="x", status="running")
+    res = start_install_job(store, "playwright", runner=lambda cmd: (0, "ok"))
+    assert res["started"] is False
+    assert res["already_running"] is True
+    assert res["job"]["id"] == existing_id
+
+
+def test_llamacpp_416_self_healing_and_error_surfacing(tmp_path, monkeypatch):
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True)
+    log_file = data_dir / "llamacpp-reranker.log"
+    log_file.write_text(
+        "0.09 W common_pull_file: server did not respond with 206 Partial Content for a resume request. Status: 416\n"
+        "0.09 E srv  llama_server: failed to download model\n",
+        encoding="utf-8",
+    )
+    hf_home = tmp_path / "hf"
+    blobs = hf_home / "hub" / "models--ggml-org--Qwen3-Reranker-0.6B-Q8_0-GGUF" / "blobs"
+    blobs.mkdir(parents=True)
+    partial = blobs / "abc.downloadInProgress"
+    partial.write_bytes(b"corrupt")
+    monkeypatch.setenv("HF_HOME", str(hf_home))
+
+    st = manage.llamacpp_process_state("reranker", "http://127.0.0.1:9932", data_dir=data_dir)
+    assert st["state"] == "stopped"
+    assert "failed to download model" in st["last_error"]
+
+    class _FakeProc:
+        pid = 515151
+
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(manage, "find_llamacpp_binary", lambda **kw: ("/opt/llama-server", "hermes"))
+    monkeypatch.setattr(manage, "llamacpp_health", lambda *a, **kw: False)
+    monkeypatch.setattr(manage.subprocess, "Popen", lambda *a, **kw: _FakeProc())
+    manage._LLAMACPP_PROCS.clear()
+
+    res = manage.start_llamacpp_server(
+        "reranker",
+        {"reranker_llamacpp_url": "http://127.0.0.1:9932", "reranker_llamacpp_model": "ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF"},
+        data_dir=data_dir,
+    )
+    assert res["ok"] is True
+    assert not partial.exists()
+
+
+def test_camofox_npm_start_detect_and_stop(tmp_path, monkeypatch):
+    home = tmp_path / "hermes"
+    pkg_dir = home / "plugin-data" / "sluice-search" / "camofox"
+    entry = pkg_dir / "node_modules" / "@askjo" / "camofox-browser" / "bin" / "camofox-browser.js"
+    entry.parent.mkdir(parents=True)
+    entry.write_text("console.log('ok')\n", encoding="utf-8")
+    data_dir = tmp_path / "data"
+
+    spawned: list[list[str]] = []
+    alive = {"value": True}
+    health = {"ok": False}
+    killed_groups: list[tuple[int, int]] = []
+
+    class _FakeProc:
+        pid = 616161
+
+        def poll(self):
+            return None if alive["value"] else 0
+
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(manage.subprocess, "Popen", lambda cmd, **kw: (spawned.append(list(cmd)), _FakeProc())[1])
+    monkeypatch.setattr(manage, "_pid_is_alive", lambda pid: alive["value"] and pid == 616161)
+    monkeypatch.setattr(manage, "camofox_health", lambda url, **kw: health["ok"])
+    monkeypatch.setattr(manage.os, "killpg", lambda pgid, sig: killed_groups.append((pgid, sig)))
+    manage._CAMOFOX_PROCS.clear()
+
+    det0 = detect(settings={"camofox_url": "http://127.0.0.1:9377"}, home=home, which=_which(), http_get=_http(False), data_dir=data_dir)
+    assert det0.details["camofox_installed"] == "true"
+    assert det0.details["camofox_state"] == "stopped"
+
+    started = manage.start_camofox({"camofox_url": "http://127.0.0.1:9377"}, home=home, data_dir=data_dir, which=_which("node"))
+    assert started["ok"] is True and started["already_running"] is False and started["pid"] == 616161
+    again = manage.start_camofox({"camofox_url": "http://127.0.0.1:9377"}, home=home, data_dir=data_dir, which=_which("node"))
+    assert again["already_running"] is True and len(spawned) == 1
+
+    det_starting = detect(settings={"camofox_url": "http://127.0.0.1:9377"}, home=home, which=_which(), http_get=_http(False), data_dir=data_dir)
+    assert det_starting.details["camofox_state"] == "starting"
+    assert det_starting.camofox_server is False
+
+    health["ok"] = True
+    det_ready = detect(settings={"camofox_url": "http://127.0.0.1:9377"}, home=home, which=_which(), http_get=_http(True), data_dir=data_dir)
+    assert det_ready.details["camofox_state"] == "ready"
+    assert det_ready.camofox_server is True
+
+    stopped = manage.stop_camofox(data_dir=data_dir)
+    assert stopped["stopped"] is True and stopped["runtime"] == "npm"
+    assert killed_groups and killed_groups[0][0] == 616161

@@ -109,11 +109,12 @@ def test_desktop_pane_imports_only_the_sdk_and_react():
     assert "require(" not in source
 
 
-def test_desktop_pane_is_a_right_side_380px_pane():
+def test_desktop_ui_uses_sidebar_nav_and_routes_not_top_level_pane():
     source = _read(DESKTOP)
-    assert re.search(r"\barea:\s*PANES_AREA\b", source)
-    assert re.search(r"placement:\s*'right'", source)
-    assert re.search(r"width:\s*'380px'", source)
+    assert re.search(r"\barea:\s*SIDEBAR_NAV_AREA\b", source)
+    assert re.search(r"\barea:\s*ROUTES_AREA\b", source)
+    assert "PANES_AREA" not in source
+    assert "path: '/sluice'" in source
 
 
 def test_desktop_pane_registers_a_settings_page_and_three_palette_commands():
@@ -132,19 +133,11 @@ def test_desktop_pane_polls_status_every_five_seconds_while_visible():
     assert "visibilitychange" in source
 
 
-def test_desktop_pane_table_has_the_seven_planned_columns():
+def test_desktop_ui_has_draggable_routing_table_and_inline_key_controls():
     source = _read(DESKTOP)
-    header = re.search(r"const header = \[([^\]]+)\]", source)
-    assert header is not None
-    assert re.findall(r"'([^']+)'", header.group(1)) == [
-        "backend",
-        "tier",
-        "key",
-        "health",
-        "p50",
-        "calls",
-        "spend",
-    ]
+    assert "draggable: true" in source
+    assert "onDrop:" in source
+    assert "ctx.rest('/keys'" in source
 
 
 def test_desktop_pane_uses_no_eval_no_websockets_and_no_markup_queries():
@@ -185,7 +178,7 @@ def test_skill_frontmatter_names_the_skill():
     fields = front.group(1)
     assert re.search(r"^name: sluice-search$", fields, re.MULTILINE)
     assert re.search(r"^description: \S", fields, re.MULTILINE)
-    assert re.search(r"^version: 1\.0\.0$", fields, re.MULTILINE)
+    assert re.search(r"^version: 1\.1\.0$", fields, re.MULTILINE)
 
 
 def test_skill_documents_every_block_class():
@@ -225,7 +218,7 @@ def _documented_hosts() -> set[str]:
 def test_readme_discloses_every_vendor_host():
     """PLAN.md:148 — the README lists every vendor. The hosts come from the reference doc."""
     hosts = _documented_hosts()
-    assert len(hosts) == 12, sorted(hosts)
+    assert len(hosts) == 13, sorted(hosts)
     readme = _read("README.md")
     missing = sorted(host for host in hosts if host not in readme)
     assert not missing, f"README does not disclose {missing}"

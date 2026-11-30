@@ -47,14 +47,15 @@ class KeenableBackend(Backend):
     def base_url(self) -> str:
         return str(self.settings.get("KEENABLE_API_URL") or KEENABLE_API_URL).rstrip("/")
 
-    def _headers(self) -> dict[str, str]:
+    def _headers(self, *, mode: str | None = None) -> dict[str, str]:
         headers = {"X-Keenable-Title": TITLE_HEADER, "Content-Type": "application/json"}
-        if self.key:
+        if mode != "keyless" and self.key:
             headers["Authorization"] = f"Bearer {self.key}"
         return headers
 
-    def _paths(self) -> tuple[str, str]:
-        suffix = "" if self.key else "/public"
+    def _paths(self, *, mode: str | None = None) -> tuple[str, str]:
+        use_keyed = mode != "keyless" and bool(self.key)
+        suffix = "" if use_keyed else "/public"
         return f"/v1/search{suffix}", f"/v1/fetch{suffix}"
 
     def search(
@@ -63,16 +64,21 @@ class KeenableBackend(Backend):
         limit: int = 5,
         *,
         freshness: str | None = None,
+        mode: str | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        path, _ = self._paths()
+        if mode == "keyed" and not self.key:
+            from ._http import failure, missing_key_message
+
+            return failure(missing_key_message("KEENABLE_API_KEY", "keenable"), kind="config")
+        path, _ = self._paths(mode=mode)
         safe_limit = max(1, min(int(limit), 20))
         effective = call_timeout(kwargs, DEFAULT_SEARCH_TIMEOUT)
         data, error = request_json(
             "POST",
             f"{self.base_url}{path}",
             vendor="keenable",
-            headers=self._headers(),
+            headers=self._headers(mode=mode),
             json_body={"query": query, "max_results": safe_limit},
             timeout=effective,
         )
@@ -88,19 +94,30 @@ class KeenableBackend(Backend):
             )
             for index, hit in enumerate(as_list((data or {}).get("results"))[:safe_limit])
         ]
+        used_mode = "keyless" if mode == "keyless" or not self.key else "keyed"
         return {"ok": True, "results": rows, "items": [], "error": None, "quota": False,
                 "out_of_credit": False, "retry_after": None, "status": 200, "kind": "ok",
-                "mode": "keyed" if self.key else "keyless"}
+                "mode": used_mode}
 
-    def extract(self, urls: Sequence[str], **kwargs: Any) -> list[dict[str, Any]]:
-        _, path = self._paths()
+    def extract(
+        self, urls: Sequence[str], *, mode: str | None = None, **kwargs: Any
+    ) -> list[dict[str, Any]]:
+        targets = [str(item) for item in urls]
+        if mode == "keyed" and not self.key:
+            from ._http import missing_key_message
+
+            return [
+                extract_error(url, missing_key_message("KEENABLE_API_KEY", "keenable"))
+                for url in targets
+            ]
+        _, path = self._paths(mode=mode)
         items: list[dict[str, Any]] = []
-        for url in [str(item) for item in urls]:
+        for url in targets:
             data, error = request_json(
                 "GET",
                 f"{self.base_url}{path}",
                 vendor="keenable",
-                headers=self._headers(),
+                headers=self._headers(mode=mode),
                 params={"url": url},
                 timeout=DEFAULT_FETCH_TIMEOUT,
             )

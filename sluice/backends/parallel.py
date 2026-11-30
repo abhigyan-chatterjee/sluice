@@ -60,10 +60,19 @@ class ParallelBackend(Backend):
         limit: int = 5,
         *,
         freshness: str | None = None,
+        mode: str | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         safe_limit = max(1, min(int(limit), 20))
         effective = call_timeout(kwargs, DEFAULT_SEARCH_TIMEOUT)
+        if mode == "keyless":
+            return self._search_keyless(query, safe_limit, effective)
+        if mode == "keyed":
+            if not self.key:
+                from ._http import missing_key_message
+
+                return failure(missing_key_message("PARALLEL_API_KEY", "parallel"), kind="config")
+            return self._search_keyed(query, safe_limit, effective)
         if self.key:
             return self._search_keyed(query, safe_limit, effective)
         return self._search_keyless(query, safe_limit, effective)
@@ -97,6 +106,11 @@ class ParallelBackend(Backend):
                 "out_of_credit": False, "retry_after": None, "status": 200, "kind": "ok",
                 "mode": "keyless"}
 
+    @property
+    def search_mode(self) -> str:
+        raw = str(self.settings.get("parallel_mode") or "fast").strip().lower()
+        return raw if raw in ("fast", "one-shot", "agentic") else "fast"
+
     def _search_keyed(self, query: str, limit: int, timeout: float = DEFAULT_SEARCH_TIMEOUT) -> dict[str, Any]:
         data, error = request_json(
             "POST",
@@ -106,8 +120,8 @@ class ParallelBackend(Backend):
             json_body={
                 "objective": query,
                 "search_queries": [query],
-                "max_results": limit,
-                "mode": "fast",
+                "mode": self.search_mode,
+                "advanced_settings": {"max_results": limit},
             },
             timeout=timeout,
         )

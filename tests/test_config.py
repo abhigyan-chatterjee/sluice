@@ -74,11 +74,11 @@ def test_runtime_defaults_match_the_manifest():
             assert str(value) == str(default), key
 
 
-def test_manifest_declares_exactly_the_ten_secrets():
+def test_manifest_declares_exactly_the_eleven_secrets():
     text = MANIFEST.read_text(encoding="utf-8")
     declared = set(_SECRET.findall(text))
     assert declared == set(SECRET_ENVS)
-    assert len(SECRET_ENVS) == 10
+    assert len(SECRET_ENVS) == 11
 
 
 def test_every_keyed_backend_has_a_plan_default():
@@ -163,6 +163,32 @@ class FakeContext:
         if self.broken:
             raise RuntimeError("config.yaml is half-written")
         return self.values.get(key, default)
+
+
+def test_new_routing_and_search_level_helpers():
+    from sluice.config import (
+        SEARCH_LEVEL_OPTIONS,
+        disabled_set,
+        is_slot_disabled,
+        parse_routing_order,
+    )
+
+    s = load_settings(
+        FakeContext(
+            {
+                "disabled_providers": "ddgs, exa:keyless",
+                "routing_mode": "custom",
+                "routing_order": "gemini:keyed, exa:keyless, gemini:keyed",
+            }
+        )
+    )
+    assert disabled_set(s) == {"ddgs", "exa:keyless"}
+    assert is_slot_disabled(s, "ddgs", "ddgs:keyless") is True
+    assert is_slot_disabled(s, "exa", "exa:keyless") is True
+    assert is_slot_disabled(s, "exa", "exa:keyed") is False
+    assert parse_routing_order(s) == ["gemini:keyed", "exa:keyless"]
+    assert s["routing_mode"] == "custom"
+    assert set(SEARCH_LEVEL_OPTIONS) == {"exa", "parallel", "tavily", "perplexity", "gemini"}
 
 
 def test_an_unknown_tier_order_is_repaired_to_the_four_known_tiers():
@@ -426,3 +452,40 @@ def test_every_validator_accepted_address_survives_the_http_boundary():
         assert result["ok"] is False, raw
         assert result["error"], raw
     assert accepted == 3, "the three loopback addresses must still be accepted"
+
+
+def test_normalize_cdp_url_accepts_loopback_and_rejects_remote():
+    from sluice.config import normalize_cdp_url
+
+    assert normalize_cdp_url("") == ("", "")
+    assert normalize_cdp_url("http://127.0.0.1:9222/") == ("http://127.0.0.1:9222", "")
+    assert normalize_cdp_url("http://localhost:9222") == ("http://localhost:9222", "")
+    assert normalize_cdp_url("http://[::1]:9222") == ("http://[::1]:9222", "")
+
+    for bad in (
+        "http://192.168.1.50:9222",
+        "https://example.com:9222",
+        "ws://127.0.0.1:9222",
+        "127.0.0.1:9222",
+        "http://127.0.0.1:9222?x=1",
+    ):
+        url, err = normalize_cdp_url(bad)
+        assert url == "" and err, bad
+
+
+def test_domain_matches_and_policy_reason():
+    from sluice.config import domain_matches, domain_policy_reason
+
+    assert domain_matches("docs.python.org", "*.python.org") is True
+    assert domain_matches("python.org", "*.python.org") is True
+    assert domain_matches("notpython.org", "*.python.org") is False
+    assert domain_matches("github.com", "github.com") is True
+
+    settings = {"allowed_domains": "github.com, *.python.org", "blocked_domains": "gist.github.com"}
+    assert domain_policy_reason("https://github.com/org/repo", settings) is None
+    assert domain_policy_reason("https://docs.python.org/3/", settings) is None
+    assert "allowed_domains" in (domain_policy_reason("https://example.com/a", settings) or "")
+    assert "blocked_domains" in (
+        domain_policy_reason("https://gist.github.com/x", {"allowed_domains": "*.github.com", "blocked_domains": "gist.github.com"})
+        or ""
+    )

@@ -50,6 +50,7 @@ NS_SEARCH_NEWS = "search:news"
 NS_EXTRACT = "extract"
 NS_EXTRACT_NEGATIVE = "extract:negative"
 NS_ROBOTS = "robots"
+NS_SEARXNG_INSTANCES = "searxng:instances"
 
 #: Latency samples kept per backend for the p50 in ``hermes sluice-search status`` and the pane.
 LATENCY_SAMPLE_WINDOW = 20
@@ -58,23 +59,21 @@ LATENCY_EMA_ALPHA = 0.3
 
 @dataclass(frozen=True)
 class StorePolicy:
-    """Defaults fixed by PLAN.md:18-23, overridable through ``plugin.yaml config_schema``."""
+    """Defaults overridable through ``plugin.yaml config_schema``."""
 
-    search_ttl_general: int = 900
+    search_ttl_general: int = 1800
     search_ttl_news: int = 300
     extract_ttl: int = 3600
     negative_ttl: int = 60
+    negative_ttl_hard: int = 300
     domain_memory_ttl: int = 86400
     circuit_failures: int = 3
-    circuit_open_seconds: int = 900
+    circuit_open_seconds: int = 300
     circuit_quota_seconds: int = 3600
     cache_max_mb: int = 200
-    #: PLAN.md:22 "delete ... rows down to 200 MB" cannot be literal when the trigger is
-    #: 150 MB; REQUIREMENTS.md §2.2 resolves the pair as a hysteresis band, so 150 MB is
-    #: the low-water mark that makes the plan's second number do real work.
     cache_low_water_mb: int = 150
-    #: PLAN.md:23: one VACUUM per week, at most.
     vacuum_interval_seconds: int = 604800
+    usage_retention_days: int = 30
 
     @classmethod
     def from_settings(cls, settings: Mapping[str, Any] | None) -> "StorePolicy":
@@ -198,6 +197,25 @@ CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS lent_tabs (
+    target_id TEXT PRIMARY KEY,
+    url       TEXT NOT NULL,
+    title     TEXT NOT NULL DEFAULT '',
+    lent_at   REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS handoffs (
+    id          TEXT PRIMARY KEY,
+    url         TEXT NOT NULL,
+    domain      TEXT NOT NULL,
+    block_class TEXT NOT NULL,
+    reason      TEXT NOT NULL DEFAULT '',
+    status      TEXT NOT NULL DEFAULT 'pending',
+    created_at  REAL NOT NULL,
+    resolved_at REAL
+);
+CREATE INDEX IF NOT EXISTS handoffs_status_at ON handoffs(status, created_at);
 """
 
 _JOB_STATUSES = frozenset({"queued", "running", "succeeded", "failed"})
@@ -239,6 +257,9 @@ class Store:
             self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.execute("PRAGMA busy_timeout=15000")
             self._conn.executescript(_SCHEMA)
+            cols = {row[1] for row in self._conn.execute("PRAGMA table_info(usage)").fetchall()}
+            if "quality_score" not in cols:
+                self._conn.execute("ALTER TABLE usage ADD COLUMN quality_score REAL")
 
     # ── lifecycle ───────────────────────────────────────────────────────────────────
 
@@ -409,6 +430,9 @@ class Store:
         that shrinks the file, runs at most once per ``vacuum_interval_seconds``.
         """
         stamp = time.time() if now is None else float(now)
+        last_prune = self._get_meta("last_usage_prune_at")
+        if last_prune is None or stamp - float(last_prune) >= 86400:
+            self.prune_usage(now=stamp)
         size = self._db_size_bytes()
         report: dict[str, Any] = {
             "triggered": False,
@@ -559,6 +583,7 @@ class Store:
         latency_ms: float | None = None,
         kind: str = "search",
         cost_usd: float = 0.0,
+        quality_score: float | None = None,
         now: float | None = None,
     ) -> BackendState:
         """A success resets the failure count and both breakers (PLAN.md:21)."""
@@ -593,7 +618,9 @@ class Store:
                 "last_ok_at = ?, updated_at = ? WHERE backend = ?",
                 (ema, json.dumps(samples), stamp, stamp, backend),
             )
-            self._record_usage(backend, kind, True, latency_ms, cost_usd, stamp)
+            self._record_usage(
+                backend, kind, True, latency_ms, cost_usd, stamp, quality_score=quality_score
+            )
         return self.backend_state(backend)
 
     def record_failure(
@@ -643,6 +670,18 @@ class Store:
                 (until, stamp, backend),
             )
 
+    def reset_backend(self, backend: str, *, now: float | None = None) -> None:
+        """Clear circuit/quota breakers and last error for one backend or slot."""
+        stamp = time.time() if now is None else float(now)
+        with self._lock:
+            self._ensure_state(backend, now=stamp)
+            self._execute(
+                "UPDATE backend_state SET consecutive_failures = 0, circuit_open_until = 0, "
+                "quota_exhausted_until = 0, last_error = NULL, last_error_at = NULL, updated_at = ? "
+                "WHERE backend = ?",
+                (stamp, backend),
+            )
+
     def _record_usage(
         self,
         backend: str,
@@ -651,11 +690,48 @@ class Store:
         latency_ms: float | None,
         cost_usd: float,
         stamp: float,
+        *,
+        quality_score: float | None = None,
     ) -> None:
         self._execute(
-            "INSERT INTO usage(backend, kind, ok, latency_ms, cost_usd, at) VALUES (?, ?, ?, ?, ?, ?)",
-            (backend, kind, 1 if ok else 0, latency_ms, float(cost_usd), stamp),
+            "INSERT INTO usage(backend, kind, ok, latency_ms, cost_usd, at, quality_score) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (backend, kind, 1 if ok else 0, latency_ms, float(cost_usd), stamp, quality_score),
         )
+
+    def recent_backend_stats(
+        self,
+        backend: str,
+        *,
+        window_seconds: float = 7 * 86400,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Rolling search reliability and average result quality for *backend*."""
+        stamp = time.time() if now is None else float(now)
+        cutoff = stamp - max(0.0, float(window_seconds))
+        with self._lock:
+            row = self._execute(
+                "SELECT COUNT(*) AS calls, "
+                "COALESCE(SUM(CASE WHEN ok = 1 THEN 1 ELSE 0 END), 0) AS ok_calls, "
+                "AVG(CASE WHEN ok = 1 AND quality_score IS NOT NULL THEN quality_score END) AS avg_q "
+                "FROM usage WHERE backend = ? AND kind = 'search' AND at >= ?",
+                (backend, cutoff),
+            ).fetchone()
+        return {
+            "calls": int(row["calls"] or 0),
+            "ok": int(row["ok_calls"] or 0),
+            "avg_quality": float(row["avg_q"]) if row["avg_q"] is not None else None,
+        }
+
+    def prune_usage(self, *, now: float | None = None) -> int:
+        """Delete usage rows older than ``usage_retention_days`` and stamp ``last_usage_prune_at``."""
+        stamp = time.time() if now is None else float(now)
+        days = max(1, int(self.policy.usage_retention_days))
+        cutoff = stamp - days * 86400
+        with self._lock:
+            cursor = self._execute("DELETE FROM usage WHERE at < ?", (cutoff,))
+            self._set_meta("last_usage_prune_at", str(stamp))
+            return int(cursor.rowcount or 0)
 
     # ── usage ───────────────────────────────────────────────────────────────────────
 
@@ -748,6 +824,146 @@ class Store:
                 (stamp,),
             ).fetchall()
         return [entry for row in rows if (entry := self.domain_memory_get(row["domain"], now=stamp))]
+
+    def domain_memory_delete(self, domain: str) -> bool:
+        with self._lock:
+            cur = self._execute("DELETE FROM domain_memory WHERE domain = ?", (domain,))
+            return bool(cur.rowcount)
+
+    def cache_delete_extract_url(self, url: str) -> int:
+        """Remove negative extract cache entries for *url* so it can be retried."""
+        deleted = 0
+        with self._lock:
+            rows = self._execute(
+                "SELECT key, value FROM cache WHERE namespace = ?",
+                (NS_EXTRACT_NEGATIVE,),
+            ).fetchall()
+            for row in rows:
+                try:
+                    payload = json.loads(row["value"])
+                except (TypeError, ValueError):
+                    continue
+                item = payload.get("item") if isinstance(payload, dict) else None
+                if isinstance(item, dict) and item.get("url") == url:
+                    cur = self._execute(
+                        "DELETE FROM cache WHERE namespace = ? AND key = ?",
+                        (NS_EXTRACT_NEGATIVE, row["key"]),
+                    )
+                    deleted += int(cur.rowcount or 0)
+        return deleted
+
+    # ── lent tabs ─────────────────────────────────────────────────────────────────
+
+    def lend_tab(
+        self, target_id: str, url: str, title: str = "", *, now: float | None = None
+    ) -> dict[str, Any]:
+        stamp = time.time() if now is None else float(now)
+        with self._lock:
+            self._execute(
+                "INSERT INTO lent_tabs(target_id, url, title, lent_at) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(target_id) DO UPDATE SET url = excluded.url, "
+                "title = excluded.title, lent_at = excluded.lent_at",
+                (target_id, url, title, stamp),
+            )
+        return {"target_id": target_id, "url": url, "title": title, "lent_at": stamp}
+
+    def unlend_tab(self, target_id: str) -> bool:
+        with self._lock:
+            cur = self._execute("DELETE FROM lent_tabs WHERE target_id = ?", (target_id,))
+            return bool(cur.rowcount)
+
+    def lent_tabs(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._execute(
+                "SELECT target_id, url, title, lent_at FROM lent_tabs ORDER BY lent_at DESC"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    # ── handoffs ──────────────────────────────────────────────────────────────────
+
+    def create_handoff(
+        self,
+        url: str,
+        domain: str,
+        block_class: str,
+        reason: str = "",
+        *,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        stamp = time.time() if now is None else float(now)
+        with self._lock:
+            existing = self._execute(
+                "SELECT id FROM handoffs WHERE url = ? AND status = 'pending'",
+                (url,),
+            ).fetchone()
+            if existing is not None:
+                hid = str(existing["id"])
+                self._execute(
+                    "UPDATE handoffs SET domain = ?, block_class = ?, reason = ?, created_at = ? "
+                    "WHERE id = ?",
+                    (domain, block_class, reason, stamp, hid),
+                )
+            else:
+                hid = uuid.uuid4().hex[:12]
+                self._execute(
+                    "INSERT INTO handoffs(id, url, domain, block_class, reason, status, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, 'pending', ?)",
+                    (hid, url, domain, block_class, reason, stamp),
+                )
+            row = self._execute("SELECT * FROM handoffs WHERE id = ?", (hid,)).fetchone()
+        return dict(row)
+
+    def list_handoffs(
+        self, status: str | None = "pending", limit: int = 20
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            if status is None:
+                rows = self._execute(
+                    "SELECT * FROM handoffs ORDER BY created_at DESC LIMIT ?",
+                    (int(limit),),
+                ).fetchall()
+            else:
+                rows = self._execute(
+                    "SELECT * FROM handoffs WHERE status = ? ORDER BY created_at DESC LIMIT ?",
+                    (status, int(limit)),
+                ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_handoff(self, handoff_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._execute(
+                "SELECT * FROM handoffs WHERE id = ?", (handoff_id,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def resolve_handoff(
+        self,
+        handoff_id: str,
+        *,
+        action: str = "continue",
+        now: float | None = None,
+    ) -> dict[str, Any] | None:
+        if action not in ("continue", "dismiss"):
+            raise ValueError(f"action must be 'continue' or 'dismiss', got {action!r}")
+        stamp = time.time() if now is None else float(now)
+        new_status = "resolved" if action == "continue" else "dismissed"
+        with self._lock:
+            row = self._execute(
+                "SELECT * FROM handoffs WHERE id = ?", (handoff_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            self._execute(
+                "UPDATE handoffs SET status = ?, resolved_at = ? WHERE id = ?",
+                (new_status, stamp, handoff_id),
+            )
+            if action == "continue":
+                self.domain_memory_delete(str(row["domain"]))
+                self.cache_delete_extract_url(str(row["url"]))
+            updated = self._execute(
+                "SELECT * FROM handoffs WHERE id = ?", (handoff_id,)
+            ).fetchone()
+        return dict(updated) if updated else None
 
     # ── jobs ────────────────────────────────────────────────────────────────────────
 

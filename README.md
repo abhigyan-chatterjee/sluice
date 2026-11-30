@@ -1,25 +1,29 @@
 # Sluice
 
 Sluice is the web layer for Hermes. One plugin serves both native web tools,
-`web_search` and `web_extract`, through a single routing provider over twelve backends, and
+`web_search` and `web_extract`, through a single routing provider over thirteen backends, and
 manages every engine it can use: a local SearXNG, keyless public endpoints, free-plan keys
 and paid keys. Configure it once and every Hermes surface, including cron sessions, gateway
 sessions, subagents and the Desktop app, routes the same way without learning a new tool
 name.
 
-- **Free first.** Routing order is local, keyless, free-plan keys, then paid. Paid is last
-  by default and never exclusive.
-- **Visible state.** Per-backend health, latency, quota and circuit state survive restarts.
-  Every result row names the backend and tier that answered it.
-- **Local extraction.** `httpx` plus trafilatura first, real Chromium through Playwright
-  second, the Camofox REST server third, with a deterministic block classifier deciding
-  when to climb and when to stop.
+- **Free first & dual slots.** Routing order is local, keyless, free-plan keys, then paid, with
+  simultaneous keyless + keyed slots, draggable custom routing order, per-provider search
+  depth/mode selectors, and Gemini Google Search grounding (`gemini-3.5-flash-lite`).
+- **ML decision models & re-rankers.** Built-in adaptive provider scoring, optional System-1 ML
+  decision models (`gemini`, `openai`, `typesafe`, or local `llama.cpp`), optional parallel
+  fan-out (`search_fanout`) with Reciprocal Rank Fusion (RRF), and zero-latency local BM25 or
+  local cross-encoder GGUF re-ranking (`Qwen3-Reranker-0.6B-Q8_0-GGUF`).
+- **Local extraction, CDP & handoffs.** `httpx` (`Accept: text/markdown`) plus GitHub REST API
+  repo fast path first, real Chromium (Playwright or loopback CDP attach with tab lending)
+  second, and Camofox third — with domain guardrails, sensitive form masking, secret
+  redaction, and human-in-the-loop `WAIT` handoffs.
 
 ```
 web_search ──┐
-             ├─► SluiceWebSearchProvider ─► Router ─► 12 backends ─► SQLite state
-web_extract ─┘                              │
-                                            └─► Fetch Ladder ─► http │ chromium │ camofox
+             ├─► SluiceWebSearchProvider ─► Router ─► 13 backends ─► SQLite state
+web_extract ─┘                              │   └─► ML Decision / RRF / Re-ranker
+                                            └─► Fetch Ladder ─► http │ chromium/CDP │ camofox
 ```
 
 Requirements: Hermes 0.22.5 or newer (`plugin.yaml`), Python 3.11 or newer.
@@ -188,13 +192,15 @@ exa (keyless, keyless) answered in 886 ms with 2 result(s)
 
 | Command | What it does |
 |---|---|
-| `hermes sluice-search doctor` | twelve-backend inventory, free/paid, key state, browser engines, the exact next command per gap |
+| `hermes sluice-search doctor` | thirteen-backend inventory, free/paid, key state, browser engines, the exact next command per gap |
 | `hermes sluice-search status` | circuit, quota, p50/EMA latency, calls, spend, cache size, per-domain block memory |
 | `hermes sluice-search setup [--apply]` | print (or run) the three config routes |
 | `hermes sluice-search use search\|extract [--apply]` | switch one Hermes backend to Sluice |
 | `hermes sluice-search test --backend <id> "query"` | one backend, one query, latency and rows |
+| `hermes sluice-search handoffs [--continue\|--dismiss <id>]` | list or resolve human-in-the-loop `WAIT` handoffs |
+| `hermes sluice-search llamacpp status\|start\|stop` | inspect, start, or stop local `llama.cpp` reranker/decision servers |
 | `hermes sluice-search cache clear` | clear the Sluice SQLite cache **and** Hermes' `cache/web` |
-| `hermes sluice-search install playwright\|camofox\|browserbase` | run an install job; never automatic |
+| `hermes sluice-search install playwright\|camofox\|browserbase\|llamacpp` | run an install job; never automatic |
 
 Every command is unattended-safe: it never prompts, returns non-zero on failure, and prints
 the command that comes next.
@@ -214,6 +220,7 @@ when keyless tiers are enabled; otherwise it is skipped.
 | Tavily | keyless / free / paid | yes | yes | `TAVILY_API_KEY` |
 | Keenable | keyless / paid | yes | yes | `KEENABLE_API_KEY` |
 | Brave | free / paid | yes | no | `BRAVE_API_KEY` |
+| Gemini | free / paid | yes | no | `GEMINI_API_KEY` |
 | Perplexity | paid | yes | yes | `PERPLEXITY_API_KEY` |
 | DeepSeek | paid | yes | yes | `DEEPSEEK_API_KEY` |
 | TinyFish | paid | yes | no | `TINYFISH_API_KEY` |
@@ -224,32 +231,59 @@ them for extraction: `web_extract` is served by the local Fetch Ladder. Per-vend
 (`plan_exa`, `plan_brave`, ...) only change routing order inside the keyed tiers. A free key
 is never labelled paid, and a paid backend never jumps a free one.
 
-Each search attempt gets a 2500 ms window by default. A backend may declare a wider window
+Each search attempt gets a 4500 ms window by default (`total_budget_ms` = 15000 ms). A backend may declare a wider window
 of its own, and `ddgs` does: it is a local multi-engine scrape rather than an API call, and
-a live call regularly exceeds the 2500 ms default, so `ddgs` declares 8000 ms. The wider
-window only ever widens that attempt, and the 8000 ms total budget is shared by the whole
-ladder: while a candidate is still behind the current one, the router keeps a default 2500 ms
-window in reserve for it, so with the defaults `ddgs` gets 5500 ms and the next backend is
+a live call regularly exceeds the default window, so `ddgs` declares 8000 ms. The wider
+window only ever widens that attempt, and the total budget is shared by the whole
+ladder: while a candidate is still behind the current one, the router keeps a default 4500 ms
+window in reserve for it, so `ddgs` gets its full 8000 ms and the next backend is
 still attemptable.
 
 ## Network and process disclosures
 
 Sluice makes network calls only when you or a Hermes tool ask it to. The destinations:
 
-- **Search and extract APIs**: the twelve vendors at their documented hosts:
+- **Search and extract APIs**: the thirteen vendors at their documented hosts:
   `api.exa.ai` and `mcp.exa.ai`, `api.parallel.ai` and `search.parallel.ai`,
   `api.firecrawl.dev`, `api.tavily.com`, `api.keenable.ai`, `api.search.brave.com`,
-  `api.perplexity.ai`, `api.deepseek.com`, `api.search.tinyfish.ai`, `api.x.ai`, plus your
-  own SearXNG at the `searxng_url` setting. The keyless paths (Exa MCP, Parallel MCP,
-  Firecrawl, Tavily, Keenable public) send no credential.
+  `generativelanguage.googleapis.com`, `api.perplexity.ai`, `api.deepseek.com`,
+  `api.search.tinyfish.ai`, `api.x.ai`, plus your own SearXNG at the `searxng_url` setting.
+  The keyless paths (Exa MCP, Parallel MCP, Firecrawl, Tavily, Keenable public) send no
+  credential.
 - **Target pages**: extraction fetches the URL you asked for, its `robots.txt`, and, only
   when the ladder climbs, the same URL through Chromium or Camofox. The redirect-hop
   SSRF guard covers the httpx and Chromium rungs; the Camofox rung hands the URL to
   your Camofox server, whose own redirects the guard cannot see. Responses are not
   sent anywhere else.
-- **Local servers**: Camofox at `CAMOFOX_URL` (default `http://localhost:9377`) and SearXNG
-  at `searxng_url` or `SEARXNG_URL`, if you run them. Health is checked with `GET /health`,
-  and SearXNG with `GET /search`.
+- **Local servers**: Camofox at `CAMOFOX_URL` (default `http://localhost:9377`), SearXNG
+  at `searxng_url` or `SEARXNG_URL`, and an optional loopback Chrome/Chromium-family CDP
+  endpoint at `cdp_url` (`127.0.0.1`, `localhost`, or `::1`), if you run them. Health is
+  checked with `GET /health`, `GET /search`, `GET /json/version`, and `GET /json/list`
+  (to let you explicitly lend open browser tabs to Sluice).
+- **Public GitHub REST API**: `api.github.com` is queried when `repo_fast_path` is enabled
+  (default `true`) for public `github.com` repository, file (`/blob/`), directory (`/tree/`),
+  and issue/PR URLs, optionally using `GITHUB_TOKEN` for higher rate limits.
+- **Guardrails, masking & handoffs**: `allowed_domains` and `blocked_domains` are checked
+  before network requests and across redirects. Extracted HTML strips form input values,
+  textareas, and contenteditable regions and redacts bearer/API tokens. When `handoffs_enabled`
+  is on, `auth_required`, `payment_required`, and `challenge` stops queue a `WAIT` card in
+  Sluice Desktop (and `hermes sluice-search handoffs`) so you can finish the step yourself
+  and click **Continue**.
+- **Opt-in vendor extract fallback**: disabled by default (`vendor_extract_fallback: false`).
+  When enabled in Settings ▸ Sluice, local `js_required` or transport failures can fall back
+  to enabled provider extract APIs in your routing order (never overriding policy, auth,
+  paywall, forbidden, rate-limit, or challenge stops).
+- **Adaptive decision model & result re-ranker**: `adaptive_routing` (default `true`) scores
+  providers within each tier by query intent, rolling reliability, latency EMA, and result
+  quality; `decision_model_provider` optionally calls a System-1 ML Decision Model (`gemini`
+  `gemini-decision-1`, `openai` `gpt-6-luna` at `api.openai.com` via `OPENAI_API_KEY`,
+  `typesafe` `jev-latest` at `api.typesafe.ai` via `TYPESAFE_API_KEY`, or loopback `llamacpp`
+  `/v1/systemone`); `search_fanout` (default `1`, up to `3`) enables concurrent multi-provider
+  RRF fusion; `reranker_mode` defaults to `local` (zero-latency BM25/RRF) and optionally supports
+  `llamacpp` (local cross-encoder GGUF via `llama-server --reranking` from `huggingface.co`,
+  reusing Hermes' or system `llama.cpp` when present or installing on explicit `install llamacpp`),
+  `gemini`, `cohere` (`api.cohere.com` via `COHERE_API_KEY`), `jina` (`api.jina.ai` via
+  `JINA_API_KEY`), or loopback `ollama` (`reranker_ollama_url`).
 
 Local processes and binary use:
 
@@ -259,11 +293,17 @@ Local processes and binary use:
 - **Camofox** is a Node server you run yourself. `hermes sluice-search install camofox` either
   starts the container `sluice-camofox` from `ghcr.io/jo-inc/camofox-browser@sha256:49f8…` (podman
   first, then docker) or, with no container runtime, installs `@askjo/camofox-browser@1.19.0` into
-  the plugin data directory and prints the `npx` command that starts it. The first start
-  downloads Camoufox (the vendor calls it "hundreds of MB"). The pane's Stop button runs
-  `podman|docker stop sluice-camofox`.
+  the plugin data directory so **Start Camofox** / **Stop Camofox** in the Engines drawer can
+  run it as a detached loopback process. The first start downloads Camoufox (the vendor calls it
+  "hundreds of MB"). With a container runtime, Stop runs `podman|docker stop sluice-camofox`.
+- **llama.cpp** (`llama-server`): `hermes sluice-search install llamacpp` reuses Hermes'
+  built-in `llama.cpp` or a system `llama-server` on `PATH` when present, or downloads prebuilt
+  binaries into the plugin data directory (`python -m sluice.llamacpp_install`). Explicit
+  **Start Reranker** / **Start Decision** (or `hermes sluice-search llamacpp start`) runs
+  `llama-server` bound strictly to `127.0.0.1` and fetches the configured GGUF model from
+  `huggingface.co` on first start.
 - **Packaged Chromium** (`google-chrome`, `chromium`, ...) is detected by the doctor and
-  never launched by Sluice.
+  never launched by Sluice unless configured via loopback `cdp_url`.
 
 Shell commands Sluice may run, always from an explicit user action:
 
@@ -272,6 +312,8 @@ python -m playwright install chromium
 podman|docker run -d --name sluice-camofox -p 9377:9377 -e CAMOFOX_PORT=9377 ghcr.io/jo-inc/camofox-browser@sha256:49f8e02f9fb0e191b406845482745efc72f835db06789e3a34e77a6ff1497046
 podman|docker stop sluice-camofox
 npm install --prefix <plugin data dir>/camofox @askjo/camofox-browser@1.19.0
+python -m sluice.llamacpp_install
+llama-server -hf <gguf-repo> --reranking --host 127.0.0.1 --port 9932
 hermes config set web.search_backend sluice-search      # only with --apply
 hermes config set web.extract_backend sluice-search     # only with --apply
 hermes config set web.cache_enabled false        # only with --apply
@@ -283,19 +325,20 @@ The SQLite store lives in the plugin data directory, `ctx.plugin_data_dir()`, no
 `~/.hermes/plugin-data/sluice/sluice.db`, or `~/.hermes/plugins/sluice-search/data` outside a
 Hermes context. It holds:
 
-- the search and extract cache, with TTLs (search 900 s general and 300 s news, extract
-  3600 s, failed URL 60 s) and LRU eviction down to a low-water mark when the file passes
+- the search and extract cache, with TTLs (search 1800 s general and 300 s news, extract
+  3600 s, failed URL 60 s transient / 300 s hard) and LRU eviction down to a low-water mark when the file passes
   200 MB;
-- backend state: circuit breakers (3 consecutive failures, 15 min; one quota error, 60 min),
+- backend state: circuit breakers (3 consecutive failures, 5 min; one quota error, 60 min),
   quota windows, latency EMA and p50 samples;
-- usage rows (backend, kind, ok, latency, cost, time) and per-domain block memory for 24 h;
+- usage rows (backend, kind, ok, latency, cost, time), per-domain block memory for 24 h,
+  lent CDP tabs, and pending `WAIT` handoffs;
 - install job records.
 
 No credential is ever written to that store. Keys live in the profile `.env` through Hermes
 and are read through `get_provider_env()`, or `os.environ` outside Hermes; the pane and the
 API expose presence and the env var name only.
 
-The dashboard API is mounted at `/api/plugins/sluice-search-search/` and speaks JSON only. The Desktop pane
+The dashboard API is mounted at `/api/plugins/sluice-search/` and speaks JSON only. The Desktop UI
 polls `/status` every 5 s while visible and holds no secret.
 
 ## Documentation
@@ -310,17 +353,14 @@ polls `/status` every 5 s while visible and holds no secret.
   implementation.
 - `references/endpoints.md`: request and response shapes for all twelve vendors.
 
-## Scope for 1.0
+## Scope for 1.1
 
 Not in this release:
 
-- Parallel or racing fan-out and result fusion. Routing is sequential.
-- Per-domain routing rules set by the user. Domain memory is automatic.
 - TLS impersonation profiles.
-- Answer synthesis and deep research mode.
+- Deep research / multi-turn report synthesis.
 - A web dashboard that is not the Desktop pane.
-- The `openai-native` backend.
-- A custom CDP browser provider.
+- The `openai-native` search backend.
 - Automatic SearXNG deployment. The compose file is a reference; nothing starts it for you.
 - CAPTCHA solving, paywall or login circumvention.
 - Per-call backend pinning in `web_search(query, limit)` or `web_extract(urls, char_limit)`.

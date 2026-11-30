@@ -127,30 +127,161 @@ def normalize_searxng_url(raw: Any) -> tuple[str, str]:
     return base, ""
 
 
+#: Loopback-only hostnames permitted for local Chrome CDP and local Ollama attachment.
+LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+
+#: Supported result re-ranker modes.
+RERANKER_MODES: tuple[str, ...] = ("local", "decision", "llamacpp", "off", "gemini", "cohere", "jina", "ollama")
+
+#: Supported System-1 ML decision model providers.
+DECISION_PROVIDERS: tuple[str, ...] = ("off", "gemini", "openai", "typesafe", "llamacpp")
+
+DEFAULT_DECISION_MODELS: dict[str, str] = {
+    "gemini": "gemini-decision-1",
+    "openai": "gpt-6-luna",
+    "typesafe": "jev-latest",
+    "llamacpp": "LiquidAI/d1-2B-GGUF",
+}
+
+RECOMMENDED_RERANKER_GGUFS: tuple[str, ...] = (
+    "ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF",
+    "gpustack/bge-reranker-v2-m3-GGUF",
+    "ggml-org-dev/jina-reranker-v1-tiny-en-GGUF",
+)
+
+RECOMMENDED_DECISION_GGUFS: tuple[str, ...] = (
+    "LiquidAI/d1-2B-GGUF",
+    "LiquidAI/d1-omni-600M-GGUF",
+    "ggml-org/Kev-4B-GGUF",
+)
+
+
+def normalize_loopback_url(
+    raw: Any, *, name: str = "url", probe_path: str = ""
+) -> tuple[str, str]:
+    """Return ``(base_url, error)`` for a loopback-only HTTP(S) endpoint."""
+    text = str(raw or "").strip()
+    if not text:
+        return "", ""
+    if len(text) > MAX_SEARXNG_URL_LENGTH:
+        return "", f"{name} is {len(text)} characters long; the limit is {MAX_SEARXNG_URL_LENGTH}."
+    if "://" not in text:
+        return "", f"{name} must include http:// or https:// (got {text!r})."
+    try:
+        parts = urlsplit(text)
+        _ = parts.port
+    except ValueError as exc:
+        return "", f"{name} is not a parseable URL: {text!r} ({exc})"
+    scheme = parts.scheme.lower()
+    if scheme not in SEARXNG_SCHEMES:
+        return "", f"{name} must use http or https (got {parts.scheme!r} in {text!r})."
+    hostname = (parts.hostname or "").lower()
+    if not parts.netloc or not hostname:
+        return "", f"{name} has no host: {text!r}."
+    if hostname not in LOOPBACK_HOSTS:
+        return "", f"{name} must point to a loopback address (127.0.0.1, localhost, or ::1)"
+    bad = next((char for char in f"{parts.netloc}{parts.path}" if char.isascii() and not char.isprintable()), "")
+    if bad:
+        return "", f"{name} contains a non-printable ASCII character {bad!r}: {text!r}."
+    if parts.query or parts.fragment:
+        return "", f"{name} must be a base URL without query or fragment: {text!r}."
+    base = f"{scheme}://{parts.netloc}{parts.path}".rstrip("/")
+    try:
+        httpx.URL(f"{base}{probe_path}")
+    except (httpx.InvalidURL, UnicodeError) as exc:
+        return "", f"{name} is not an address httpx can request ({exc}): {_clip(text)!r}."
+    return base, ""
+
+
+def normalize_cdp_url(raw: Any) -> tuple[str, str]:
+    """Return ``(base_url, error)`` for a loopback-only Chrome DevTools Protocol endpoint."""
+    return normalize_loopback_url(raw, name="cdp_url", probe_path="/json/version")
+
+
 #: Every setting declared in ``plugin.yaml config_schema`` with its default. The plan
 #: keys are per-vendor (`plan_exa`, `plan_brave`, ...) so the pane's toggle writes one key.
 DEFAULTS: dict[str, Any] = {
     "tier_order": "local,keyless,free,paid",
+    "routing_mode": "auto",
+    "routing_order": "",
+    "disabled_providers": "",
     "keyless_enabled": True,
-    "per_backend_budget_ms": 2500,
-    "total_budget_ms": 8000,
-    "search_ttl_general": 900,
+    "per_backend_budget_ms": 4500,
+    "total_budget_ms": 15000,
+    "search_ttl_general": 1800,
     "search_ttl_news": 300,
     "extract_ttl": 3600,
     "negative_ttl": 60,
+    "negative_ttl_hard": 300,
     "domain_memory_ttl": 86400,
     "circuit_failures": 3,
-    "circuit_open_seconds": 900,
+    "circuit_open_seconds": 300,
     "circuit_quota_seconds": 3600,
     "cache_max_mb": 200,
+    "usage_retention_days": 30,
     "searxng_url": "",
+    "exa_search_type": "auto",
+    "parallel_mode": "fast",
+    "tavily_search_depth": "basic",
+    "perplexity_context_size": "low",
+    "gemini_model": "gemini-3.5-flash-lite",
+    "repo_fast_path": True,
+    "cdp_url": "",
+    "vendor_extract_fallback": False,
+    "allowed_domains": "",
+    "blocked_domains": "",
+    "handoffs_enabled": True,
+    "adaptive_routing": True,
+    "search_fanout": 1,
+    "reranker_mode": "local",
+    "reranker_model": "",
+    "reranker_ollama_url": "http://127.0.0.1:11434",
+    "decision_model_provider": "off",
+    "decision_model": "",
+    "decision_local_url": "http://127.0.0.1:9931",
+    "reranker_llamacpp_url": "http://127.0.0.1:9932",
+    "reranker_llamacpp_model": "ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF",
     **plan_settings(),
     #: Not in the manifest: the local Camofox REST server address, overridable by
     #: ``CAMOFOX_URL`` like the official plugin does.
     "camofox_url": "http://localhost:9377",
 }
 
-#: Secrets declared by the manifest, in the same order (PLAN.md:49-52).
+#: Per-provider search level / depth / model choices exposed in the UI and validated on write.
+SEARCH_LEVEL_OPTIONS: dict[str, dict[str, Any]] = {
+    "exa": {
+        "key": "exa_search_type",
+        "options": ("auto", "fast", "instant", "neural", "keyword", "deep"),
+        "default": "auto",
+    },
+    "parallel": {
+        "key": "parallel_mode",
+        "options": ("fast", "one-shot", "agentic"),
+        "default": "fast",
+    },
+    "tavily": {
+        "key": "tavily_search_depth",
+        "options": ("ultra-fast", "fast", "basic", "advanced"),
+        "default": "basic",
+    },
+    "perplexity": {
+        "key": "perplexity_context_size",
+        "options": ("low", "medium", "high"),
+        "default": "low",
+    },
+    "gemini": {
+        "key": "gemini_model",
+        "options": (
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
+            "gemini-3.5-flash",
+            "gemini-3-flash-preview",
+        ),
+        "default": "gemini-3.5-flash-lite",
+    },
+}
+
+#: Secrets declared by the manifest, in the same order.
 SECRET_ENVS: tuple[str, ...] = (
     "EXA_API_KEY",
     "PARALLEL_API_KEY",
@@ -158,14 +289,25 @@ SECRET_ENVS: tuple[str, ...] = (
     "TAVILY_API_KEY",
     "KEENABLE_API_KEY",
     "BRAVE_API_KEY",
+    "GEMINI_API_KEY",
     "PERPLEXITY_API_KEY",
     "XAI_API_KEY",
     "DEEPSEEK_API_KEY",
     "TINYFISH_API_KEY",
 )
 
-#: Not a Sluice backend: Browserbase is a browser-engine choice Hermes owns.
-EXTRA_ENVS: tuple[str, ...] = ("BROWSERBASE_API_KEY", "CAMOFOX_URL")
+#: Not a Sluice backend: Browserbase is a browser-engine choice Hermes owns, CAMOFOX_URL
+#: configures the local Camofox server, GITHUB_TOKEN raises public GitHub API rate limits,
+#: and COHERE_API_KEY / JINA_API_KEY power optional semantic result re-rankers.
+EXTRA_ENVS: tuple[str, ...] = (
+    "BROWSERBASE_API_KEY",
+    "CAMOFOX_URL",
+    "GITHUB_TOKEN",
+    "COHERE_API_KEY",
+    "JINA_API_KEY",
+    "OPENAI_API_KEY",
+    "TYPESAFE_API_KEY",
+)
 
 #: The manifest name, also the plugin id Hermes stores settings under.
 PLUGIN_ID = "sluice-search"
@@ -248,7 +390,115 @@ def load_settings(ctx: Any = None) -> dict[str, Any]:
 
     settings["tier_order"] = _normalize_tier_order(settings.get("tier_order"))
     settings["keyless_enabled"] = _as_bool(settings.get("keyless_enabled"), True)
+    settings["repo_fast_path"] = _as_bool(settings.get("repo_fast_path"), True)
+    settings["vendor_extract_fallback"] = _as_bool(settings.get("vendor_extract_fallback"), False)
+    settings["handoffs_enabled"] = _as_bool(settings.get("handoffs_enabled"), True)
+    settings["adaptive_routing"] = _as_bool(settings.get("adaptive_routing"), True)
+    try:
+        fanout = int(settings.get("search_fanout", 1))
+    except (TypeError, ValueError):
+        fanout = 1
+    settings["search_fanout"] = max(1, min(3, fanout))
+    rmode = str(settings.get("reranker_mode") or "local").strip().lower()
+    settings["reranker_mode"] = rmode if rmode in RERANKER_MODES else "local"
+    ollama_raw = str(settings.get("reranker_ollama_url") or "").strip() or DEFAULTS["reranker_ollama_url"]
+    ollama_url, ollama_err = normalize_loopback_url(
+        ollama_raw, name="reranker_ollama_url", probe_path="/api/tags"
+    )
+    settings["reranker_ollama_url"] = ollama_url or DEFAULTS["reranker_ollama_url"]
+    settings["reranker_ollama_url_error"] = ollama_err
+    dprov = str(settings.get("decision_model_provider") or "off").strip().lower()
+    settings["decision_model_provider"] = dprov if dprov in DECISION_PROVIDERS else "off"
+    dlocal_raw = str(settings.get("decision_local_url") or "").strip() or DEFAULTS["decision_local_url"]
+    dlocal_url, dlocal_err = normalize_loopback_url(
+        dlocal_raw, name="decision_local_url", probe_path="/health"
+    )
+    settings["decision_local_url"] = dlocal_url or DEFAULTS["decision_local_url"]
+    settings["decision_local_url_error"] = dlocal_err
+    rlcpp_raw = str(settings.get("reranker_llamacpp_url") or "").strip() or DEFAULTS["reranker_llamacpp_url"]
+    rlcpp_url, rlcpp_err = normalize_loopback_url(
+        rlcpp_raw, name="reranker_llamacpp_url", probe_path="/health"
+    )
+    settings["reranker_llamacpp_url"] = rlcpp_url or DEFAULTS["reranker_llamacpp_url"]
+    settings["reranker_llamacpp_url_error"] = rlcpp_err
+    cdp_raw = str(settings.get("cdp_url") or "").strip() or os.environ.get("SLUICE_CDP_URL", "").strip()
+    settings["cdp_url"], settings["cdp_url_error"] = normalize_cdp_url(cdp_raw)
+    mode = str(settings.get("routing_mode") or "auto").strip().lower()
+    settings["routing_mode"] = mode if mode in ("auto", "custom") else "auto"
     return settings
+
+
+def disabled_set(settings: Mapping[str, Any]) -> frozenset[str]:
+    """Lowercased vendor or slot IDs disabled by ``disabled_providers``."""
+    raw = str(settings.get("disabled_providers") or "")
+    return frozenset(part.strip().lower() for part in raw.split(",") if part.strip())
+
+
+def is_slot_disabled(settings: Mapping[str, Any], vendor: str, slot_id: str) -> bool:
+    """True when either *vendor* or *slot_id* is listed in ``disabled_providers``."""
+    disabled = disabled_set(settings)
+    return vendor.lower() in disabled or slot_id.lower() in disabled
+
+
+def parse_domain_patterns(raw: Any) -> list[str]:
+    """Parse comma/whitespace-separated domain or wildcard patterns."""
+    tokens = str(raw or "").replace(",", " ").split()
+    seen: list[str] = []
+    for token in tokens:
+        cleaned = token.strip().lower()
+        if "://" in cleaned:
+            cleaned = urlsplit(cleaned).hostname or ""
+        else:
+            cleaned = cleaned.split("/", 1)[0].split(":", 1)[0]
+        cleaned = cleaned.rstrip(".")
+        if cleaned and cleaned not in seen:
+            seen.append(cleaned)
+    return seen
+
+
+def domain_matches(host: str, pattern: str) -> bool:
+    """Match a hostname against an exact domain or ``*.domain`` wildcard."""
+    norm_host = str(host or "").strip().lower().rstrip(".")
+    norm_pat = str(pattern or "").strip().lower().rstrip(".")
+    if not norm_host or not norm_pat:
+        return False
+    if norm_pat.startswith("*."):
+        base = norm_pat[2:]
+        return bool(base) and (norm_host == base or norm_host.endswith("." + base))
+    if norm_pat.startswith("."):
+        base = norm_pat[1:]
+        return bool(base) and (norm_host == base or norm_host.endswith("." + base))
+    return norm_host == norm_pat
+
+
+def domain_policy_reason(url: str, settings: Mapping[str, Any] | None) -> str | None:
+    """Return a refusal reason if *url* violates ``blocked_domains`` or ``allowed_domains``."""
+    if not settings:
+        return None
+    blocked = parse_domain_patterns(settings.get("blocked_domains"))
+    allowed = parse_domain_patterns(settings.get("allowed_domains"))
+    if not blocked and not allowed:
+        return None
+    host = (urlsplit(str(url or "")).hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return None
+    for pat in blocked:
+        if domain_matches(host, pat):
+            return f"blocked_domains rule ({pat}) disallows {host}"
+    if allowed and not any(domain_matches(host, pat) for pat in allowed):
+        return f"allowed_domains policy excludes {host}"
+    return None
+
+
+def parse_routing_order(settings: Mapping[str, Any]) -> list[str]:
+    """Ordered, deduplicated vendor or slot IDs from ``routing_order``."""
+    raw = str(settings.get("routing_order") or "")
+    seen: list[str] = []
+    for part in raw.split(","):
+        token = part.strip().lower()
+        if token and token not in seen:
+            seen.append(token)
+    return seen
 
 
 def _normalize_tier_order(raw: Any) -> str:
@@ -296,10 +546,25 @@ def configured_backends(
             continue
         if capability == "extract" and not spec.extract:
             continue
-        if spec.secret_env and not settings.get(spec.secret_env):
-            if "keyless" not in spec.tiers or not settings.get("keyless_enabled", True):
+        if vendor.lower() in disabled_set(settings):
+            continue
+        if spec.id == "searxng":
+            has_local = bool(str(settings.get("searxng_url") or "").strip()) and not is_slot_disabled(
+                settings, "searxng", "searxng:local"
+            )
+            if not has_local:
                 continue
-        if spec.id == "searxng" and not str(settings.get("searxng_url") or "").strip():
+            usable.append(vendor)
+            continue
+        has_key = bool(spec.secret_env and settings.get(spec.secret_env)) and not is_slot_disabled(
+            settings, vendor, f"{vendor}:keyed"
+        )
+        has_keyless = (
+            "keyless" in spec.tiers
+            and bool(settings.get("keyless_enabled", True))
+            and not is_slot_disabled(settings, vendor, f"{vendor}:keyless")
+        )
+        if not (has_key or has_keyless):
             continue
         usable.append(vendor)
     return usable

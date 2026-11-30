@@ -1,4 +1,4 @@
-"""Sluice dashboard API — the FastAPI wrapper, mounted at ``/api/plugins/sluice-search-search/``.
+"""Sluice dashboard API — the FastAPI wrapper, mounted at ``/api/plugins/sluice-search/``.
 
 PLAN.md:127-134 fixes the route list: ``GET /status``, ``POST /probe``, ``POST /test``,
 ``POST /install``, ``GET /jobs/{id}``, ``POST /cache/clear``. Two support routes are added
@@ -97,9 +97,11 @@ def status() -> dict[str, Any]:
 
 @router.post("/probe")
 def probe(payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
-    """Probe one backend (``{backend: id}``) or every configured one."""
-    backend = payload.get("backend") if isinstance(payload, dict) else None
-    return _safe(api.probe_payload, backend)
+    """Probe one backend (``{backend: id, mode?: ...}``) or every configured active slot."""
+    body = payload if isinstance(payload, dict) else {}
+    backend = body.get("backend")
+    mode = body.get("mode") or None
+    return _safe(api.probe_payload, backend, mode=mode)
 
 
 @router.post("/test")
@@ -114,6 +116,7 @@ def test(payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
         api.test_payload,
         body.get("query"),
         backend_id=body.get("backend") or None,
+        mode=body.get("mode") or None,
         limit=body.get("limit", 5),
     )
 
@@ -160,3 +163,56 @@ def setup(payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
     """Print, or apply, the three ``hermes config set`` routes."""
     body = payload if isinstance(payload, dict) else {}
     return _safe(api.setup_payload, apply=bool(body.get("apply")))
+
+
+@router.post("/keys")
+def post_keys(payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+    """Persist or clear one declared provider API key in Hermes' ``.env``."""
+    body = payload if isinstance(payload, dict) else {}
+    return _safe(
+        api.save_key_payload,
+        str(body.get("env") or ""),
+        body.get("value"),
+        action=str(body.get("action") or "set"),
+    )
+
+
+@router.get("/cdp/tabs")
+def cdp_tabs() -> dict[str, Any]:
+    """List open user tabs from the configured loopback CDP browser."""
+    return _safe(api.cdp_tabs_payload)
+
+
+@router.post("/cdp/tabs/lend")
+def lend_tab(payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+    """Lend or unlend one CDP browser tab."""
+    body = payload if isinstance(payload, dict) else {}
+    return _safe(
+        api.lend_tab_payload,
+        str(body.get("target_id") or ""),
+        str(body.get("url") or ""),
+        str(body.get("title") or ""),
+        action=str(body.get("action") or "lend"),
+    )
+
+
+@router.post("/handoffs/{handoff_id}/resolve")
+def resolve_handoff(handoff_id: str, payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+    """Resolve (continue) or dismiss a pending human-in-the-loop handoff."""
+    body = payload if isinstance(payload, dict) else {}
+    return _safe(
+        api.resolve_handoff_payload,
+        handoff_id,
+        action=str(body.get("action") or "continue"),
+    )
+
+
+@router.post("/llamacpp")
+def llamacpp_action(payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+    """Start or stop a local ``llama.cpp`` reranker or decision server."""
+    body = payload if isinstance(payload, dict) else {}
+    return _safe(
+        api.llamacpp_action_payload,
+        str(body.get("kind") or "reranker"),
+        action=str(body.get("action") or "start"),
+    )

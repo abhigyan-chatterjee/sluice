@@ -50,13 +50,18 @@ class TavilyBackend(Backend):
     def base_url(self) -> str:
         return str(self.settings.get("TAVILY_BASE_URL") or TAVILY_API_URL).rstrip("/")
 
-    def _headers(self) -> dict[str, str]:
+    def _headers(self, *, mode: str | None = None) -> dict[str, str]:
         headers = {"X-Client-Name": CLIENT_NAME, "Content-Type": "application/json"}
-        if self.key:
+        if mode != "keyless" and self.key:
             headers["Authorization"] = f"Bearer {self.key}"
         else:
             headers["X-Tavily-Access-Mode"] = "keyless"
         return headers
+
+    @property
+    def search_depth(self) -> str:
+        raw = str(self.settings.get("tavily_search_depth") or "basic").strip().lower()
+        return raw if raw in ("ultra-fast", "fast", "basic", "advanced") else "basic"
 
     def search(
         self,
@@ -64,17 +69,23 @@ class TavilyBackend(Backend):
         limit: int = 5,
         *,
         freshness: str | None = None,
+        mode: str | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
+        if mode == "keyed" and not self.key:
+            from ._http import failure, missing_key_message
+
+            return failure(missing_key_message("TAVILY_API_KEY", "tavily"), kind="config")
         safe_limit = max(1, min(int(limit), 20))
         effective = call_timeout(kwargs, DEFAULT_SEARCH_TIMEOUT)
         data, error = request_json(
             "POST",
             f"{self.base_url}/search",
             vendor="tavily",
-            headers=self._headers(),
+            headers=self._headers(mode=mode),
             json_body={
                 "query": query,
+                "search_depth": self.search_depth,
                 "max_results": safe_limit,
                 "include_raw_content": False,
                 "include_images": False,
@@ -94,17 +105,27 @@ class TavilyBackend(Backend):
             )
             for index, hit in enumerate(results[:safe_limit])
         ]
+        used_mode = "keyless" if mode == "keyless" or not self.key else "keyed"
         return {"ok": True, "results": rows, "items": [], "error": None, "quota": False,
                 "out_of_credit": False, "retry_after": None, "status": 200, "kind": "ok",
-                "mode": "keyed" if self.key else "keyless"}
+                "mode": used_mode}
 
-    def extract(self, urls: Sequence[str], **kwargs: Any) -> list[dict[str, Any]]:
+    def extract(
+        self, urls: Sequence[str], *, mode: str | None = None, **kwargs: Any
+    ) -> list[dict[str, Any]]:
         targets = [str(url) for url in urls]
+        if mode == "keyed" and not self.key:
+            from ._http import missing_key_message
+
+            return [
+                extract_error(url, missing_key_message("TAVILY_API_KEY", "tavily"))
+                for url in targets
+            ]
         data, error = request_json(
             "POST",
             f"{self.base_url}/extract",
             vendor="tavily",
-            headers=self._headers(),
+            headers=self._headers(mode=mode),
             json_body={"urls": targets, "include_images": False},
             timeout=DEFAULT_FETCH_TIMEOUT,
         )

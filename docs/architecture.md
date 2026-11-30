@@ -36,19 +36,22 @@ Hermes tool layer
 | `__init__.py` | `register(ctx)`: provider, `hermes sluice-search` command tree, bundled skill. All imports are function-local so the validation probe can import the file without Hermes. |
 | `sluice/provider.py` | The single `WebSearchProvider` named `sluice`. Capability flags, availability, lazy router and store construction, failure envelopes. |
 | `sluice/config.py` | Runtime view of `plugin.yaml` `config_schema`: defaults, saved settings, credentials, tier normalization, plugin data directory. |
-| `sluice/router.py` | Tier policy, candidate ordering, budgets, fallback, cache keys, winner metadata. |
+| `sluice/router.py` | Tier policy, candidate ordering, adaptive/ML decision routing, parallel fan-out, budgets, fallback, cache keys, winner metadata. |
+| `sluice/ranking.py` | Query intent detection, adaptive provider scoring, System-1 ML decision models, RRF fusion, and local/API/cross-encoder result re-rankers. |
+| `sluice/repo_fetch.py` | Public GitHub REST API fast path for repository, file, directory, and issue/PR URLs. |
+| `sluice/llamacpp_install.py` | Prebuilt `llama-server` binary downloader into Sluice's plugin data directory when Hermes/system `llama.cpp` is absent. |
 | `sluice/backends/__init__.py` | `BackendSpec` registry, `Backend` base class, mode and tier resolution, `make_backend`, `specs`. |
-| `sluice/backends/*.py` | One self-contained HTTP adapter per vendor. No Hermes imports. |
-| `sluice/ladder.py` | Nine-class block classifier, robots and policy checks, the three-stage fetch ladder. |
-| `sluice/store.py` | SQLite store: `backend_state`, `usage`, `cache`, `domain_memory`, `jobs`, plus internal `meta`. WAL, one connection, re-entrant lock, no ORM. |
-| `sluice/manage.py` | Detection and install jobs for the browser engines, the `hermes config set` route, outer cache clearing. |
-| `sluice/cli.py` | The seven `hermes sluice-search` subcommands and the standalone `sluice` console script. |
-| `sluice/api.py` | Dashboard behaviour with no web framework in it: status, probe, test, install, jobs, cache, settings, setup. |
-| `dashboard/plugin_api.py` | FastAPI wrapper mounted at `/api/plugins/sluice-search-search/`. Thin handlers around `sluice.api`, each wrapped in `_safe`. |
+| `sluice/backends/*.py` | One self-contained HTTP adapter per vendor (13 adapters, including `gemini.py`). No Hermes imports. |
+| `sluice/ladder.py` | Nine-class block classifier, robots/domain guardrails, form masking & redaction, and the three-stage fetch ladder (with CDP/lent-tab support). |
+| `sluice/store.py` | SQLite store: `backend_state`, `usage`, `cache`, `domain_memory`, `jobs`, `lent_tabs`, `handoffs`, plus internal `meta`. WAL, one connection, re-entrant lock, no ORM. |
+| `sluice/manage.py` | Detection, install jobs, and detached process-group management for Playwright, Camofox, CDP browsers, and `llama.cpp`; `hermes config set` route; outer cache clearing. |
+| `sluice/cli.py` | The `hermes sluice-search` subcommands (`doctor`, `status`, `setup`, `use`, `test`, `cache`, `install`, `handoffs`, `llamacpp`) and the standalone `sluice` console script. |
+| `sluice/api.py` | Dashboard behaviour with no web framework in it: status, probe, test, install, jobs, cache, settings, keys, CDP tabs/lend, handoffs, `llamacpp`, setup. |
+| `dashboard/plugin_api.py` | FastAPI wrapper mounted at `/api/plugins/sluice-search/`. Thin handlers around `sluice.api`, each wrapped in `_safe`. |
 | `dashboard/manifest.json` | Declares `entry: dist/index.js` and `api: plugin_api.py`; `tab.hidden: true` because the pane is the UI. |
-| `dashboard/dist/index.js` | Dashboard loader hook (`registry.register('sluice', ...)`); no tab. |
-| `desktop/plugin.js` | Desktop pane, settings page, three palette commands. Plain ESM, imports only the SDK and React. |
-| `skills/sluice/SKILL.md` | When the ladder climbs, what the nine classes mean, how to read `doctor`. Registered through `ctx.register_skill`. |
+| `dashboard/dist/index.js` | Dashboard loader hook (`registry.register('sluice-search', ...)`); no tab. |
+| `desktop/plugin.js` | Desktop page (`SIDEBAR_NAV_AREA` + `ROUTES_AREA` `/sluice`), settings page, three palette commands. Plain ESM, imports only the SDK and React. |
+| `skills/sluice-search/SKILL.md` | When the ladder climbs, what the nine classes mean, how to read `doctor`. Registered through `ctx.register_skill`. |
 | `demo/fixture_server.py` | Deterministic HTTP targets for the demo and the ladder tests. |
 | `docker/searxng/` | Reference SearXNG with `search.formats: [html, json]`, bound to localhost. |
 
@@ -239,8 +242,8 @@ exponential backoff. A success resets both.
 | `tools/web_tools_truncate._trim_results` | worked around in `sluice/ladder.py` | The wrapper strips every extract key except `url`, `title`, `content`, `error`, `blocked_by_policy`. Sluice puts the block class and final stage in one header line at the top of `content`; the full chain stays in `stages` for the pane and the API. Search rows are not trimmed, so `backend` and `tier` survive as extra row keys. |
 | `tools/web_result_cache` | `sluice/manage.py`, `sluice/cli.py` | Hermes' outer cache (20 minutes by default). `setup --apply` turns it off so one tier-aware cache governs; `cache clear` clears `cache/web` as well as the SQLite cache. |
 | `dashboard/manifest.json` | whole file | Declares `api: plugin_api.py` (Hermes rejects an API path outside `dashboard/`) and `entry: dist/index.js` for the loader. `tab.hidden: true`: the pane is the UI. |
-| `dashboard/plugin_api.py` | `/api/plugins/sluice-search-search/` | Routes: `GET /status`, `POST /probe`, `POST /test`, `POST /install`, `GET /jobs/{id}`, `POST /cache/clear`, plus `GET/POST /settings` and `POST /setup` for the pane. Every handler is wrapped in `_safe`, so a failure is a JSON body, not a 500. |
-| `desktop/plugin.js` | default export `{id, name, register(ctx)}` | `ctx.register({area: PANES_AREA, data: {placement: 'right', width: '380px'}})` for the pane; `ctx.registerSettingsPage` for the settings page; three commands under `PALETTE_AREA`: `sluice.probe`, `sluice.test`, `sluice.cache.clear`. Polls `/status` every 5 s while visible (`POLL_MS`) and holds no secret, no `eval`, no DOM markup queries. |
+| `dashboard/plugin_api.py` | `/api/plugins/sluice-search/` | Routes: `GET /status`, `POST /probe`, `POST /test`, `POST /install`, `GET /jobs/{id}`, `POST /cache/clear`, `GET/POST /settings`, `POST /setup`, `POST /keys`. Every handler is wrapped in `_safe`, so a failure is a JSON body, not a 500. |
+| `desktop/plugin.js` | default export `{id, name, register(ctx)}` | `SIDEBAR_NAV_AREA` + `ROUTES_AREA` (`/sluice`) for the control page; `ctx.registerSettingsPage` for the settings page; three commands under `PALETTE_AREA`. Polls `/status` every 5 s while visible (`POLL_MS`) and holds no secret, no `eval`, no DOM markup queries. |
 | `ctx.register_cli_command` | `__init__.py` | Registers `sluice` with `setup_fn`/`handler_fn`, which is how `hermes sluice-search <command>` reaches `sluice/cli.py`. |
 | `ctx.register_skill` | `__init__.py` | Registers `skills/sluice/SKILL.md` when the host supports it. Optional: a missing skill file must not stop the provider from loading. |
 

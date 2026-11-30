@@ -566,21 +566,22 @@ def http_stage(
     client: Any = None,
     timeout: float = HTTP_TIMEOUT_SECONDS,
     sleep: Callable[[float], None] = time.sleep,
+    prefer_markdown: bool = True,
 ) -> StageOutcome:
-    """Stage 1: honest HTTP, no browser-only headers, trafilatura extraction."""
+    """Stage 1: honest HTTP, optional Markdown negotiation, trafilatura extraction."""
     started = time.monotonic()
     owns = client is None
     http = client or page_client(timeout)
     _ensure_redirect_guard(http)
     try:
-        outcome = _http_attempt(http, url, timeout=timeout)
+        outcome = _http_attempt(http, url, timeout=timeout, prefer_markdown=prefer_markdown)
         if outcome.block_class == "rate_limited":
             wait = _retry_after(outcome.http_headers)
             if wait is not None and wait <= RETRY_AFTER_CAP_SECONDS:
                 sleep(wait)
-                outcome = _http_attempt(http, url, timeout=timeout)
+                outcome = _http_attempt(http, url, timeout=timeout, prefer_markdown=prefer_markdown)
         elif outcome.block_class == "error" and (outcome.status or 0) >= 500:
-            outcome = _http_attempt(http, url, timeout=timeout)
+            outcome = _http_attempt(http, url, timeout=timeout, prefer_markdown=prefer_markdown)
     except Exception as exc:  # noqa: BLE001 - one URL never raises the batch
         outcome = StageOutcome(
             stage="http", block_class="error", url=url, error=f"http stage failed: {exc}"
@@ -592,10 +593,33 @@ def http_stage(
     return outcome
 
 
-def _http_attempt(http: Any, url: str, *, timeout: float) -> StageOutcome:
+_PASSTHROUGH_CONTENT_TYPES: tuple[str, ...] = (
+    "text/markdown",
+    "text/x-markdown",
+    "text/plain",
+    "application/json",
+)
+
+
+def _markdown_title(text: str) -> str:
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("# "):
+            return stripped[2:].strip()
+    return ""
+
+
+def _http_attempt(
+    http: Any, url: str, *, timeout: float, prefer_markdown: bool = True
+) -> StageOutcome:
+    accept = (
+        "text/markdown, text/html;q=0.9, application/xhtml+xml;q=0.9, application/xml;q=0.8, */*;q=0.7"
+        if prefer_markdown
+        else "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+    )
     headers = {
         "User-Agent": USER_AGENT,
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept": accept,
         "Accept-Language": f"{host_locale()},en;q=0.8",
         "Accept-Encoding": "gzip, deflate",
     }
@@ -618,8 +642,14 @@ def _http_attempt(http: Any, url: str, *, timeout: float) -> StageOutcome:
         signals=signals(response.headers, body),
     )
     if block_class == "ok":
-        outcome.title = page_title(response.text or "")
-        outcome.content = extract_text(body, final_url)
+        lowered_ctype = content_type.split(";", 1)[0].strip().lower()
+        if any(lowered_ctype == token or lowered_ctype.startswith(token) for token in _PASSTHROUGH_CONTENT_TYPES):
+            text = (response.text or "").strip()
+            outcome.content = text
+            outcome.title = _markdown_title(text) if "markdown" in lowered_ctype else ""
+        else:
+            outcome.title = page_title(response.text or "")
+            outcome.content = extract_text(body, final_url)
     elif block_class in ("challenge", "forbidden", "auth_required", "payment_required", "rate_limited"):
         outcome.error = f"HTTP {response.status_code} classified as {block_class}"
     return outcome
@@ -674,6 +704,10 @@ def _chromium_skipped(url: str, exc: BaseException) -> StageOutcome:
     )
 
 
+def _normalize_tab_url(url: str) -> str:
+    return str(url or "").split("#", 1)[0].rstrip("/")
+
+
 def chromium_stage(
     url: str,
     *,
@@ -681,18 +715,22 @@ def chromium_stage(
     timeout: float = CHROMIUM_TIMEOUT_SECONDS,
     locale: str | None = None,
     timezone_id: str | None = None,
+    cdp_url: str = "",
+    lent_urls: Sequence[str] = (),
+    settings: Mapping[str, Any] | None = None,
 ) -> StageOutcome:
-    """Stage 2: the real Chromium build, never the headless shell.
+    """Stage 2: real Chromium via optional local CDP attach or Playwright launch.
 
     ``headless=False`` plus ``--headless=new`` runs the full browser without a display;
     Playwright's own ``headless=True`` launches the shell, which has no ``window.chrome``,
-    no plugins and a ``HeadlessChrome`` user agent (RESEARCH-blocks.md:25-28, 71-77).
-    ``--disable-blink-features=AutomationControlled`` is what actually clears
-    ``navigator.webdriver`` without a detectable JS patch.
+    no plugins and a ``HeadlessChrome`` user agent.
+    ``--disable-blink-features=AutomationControlled`` clears ``navigator.webdriver``
+    without a detectable JS patch.
 
-    Every locale that reaches ``new_context`` is normalized first, including a caller
-    supplied one: Chromium accepts ``locale='C'`` at context creation and only fails at
-    ``new_page()`` with ``Emulation.setLocaleOverride: Invalid locale name``.
+    When *cdp_url* is a valid loopback address and responds to ``connect_over_cdp``,
+    Sluice opens a fresh page inside the user's running browser (or reads a user-lent
+    tab's live DOM without navigating or closing it), attaches the SSRF and domain
+    navigation guard on that page only, and closes only the page it opened on exit.
     """
     started = time.monotonic()
     try:
@@ -714,49 +752,100 @@ def chromium_stage(
         f"--lang={browser_locale}",
         "--window-size=1440,900",
     ]
+    valid_cdp = ""
+    if str(cdp_url or "").strip():
+        from .config import normalize_cdp_url
+
+        valid_cdp, _ = normalize_cdp_url(cdp_url)
+
     try:
         with sync_playwright() as runtime:
-            # Playwright's managed build wins; only when it is missing does a Chromium on
-            # PATH stand in. If launch still fails (an incomplete managed dir, an
-            # incompatible packaged build), the rung is skipped with the real error.
-            executable_path = None if playwright_chromium_build() is not None else packaged_chromium_path()
-            executable_path = executable_path or None
-            try:
-                browser = _launch_chromium(runtime.chromium, args, executable_path)
-            except Exception as first_exc:  # noqa: BLE001 - missing browser binary
-                fallback = packaged_chromium_path() if executable_path is None else ""
-                if not fallback:
-                    return _chromium_skipped(url, first_exc)
+            browser = None
+            attached_cdp = False
+            if valid_cdp and callable(getattr(runtime.chromium, "connect_over_cdp", None)):
                 try:
-                    browser = _launch_chromium(runtime.chromium, args, fallback)
-                except Exception as exc:  # noqa: BLE001
-                    return _chromium_skipped(url, exc)
-            try:
-                context = browser.new_context(
-                    locale=browser_locale,
-                    timezone_id=zone,
-                    viewport={"width": 1440, "height": 900},
-                )
-                if cookies:
+                    browser = runtime.chromium.connect_over_cdp(
+                        valid_cdp, timeout=min(int(timeout * 1000), 5_000)
+                    )
+                    attached_cdp = True
+                except Exception:  # noqa: BLE001 - fall back to local launch if CDP unavailable
+                    browser = None
+
+            if browser is None:
+                # Playwright's managed build wins; only when it is missing does a Chromium on
+                # PATH stand in. If launch still fails (an incomplete managed dir, an
+                # incompatible packaged build), the rung is skipped with the real error.
+                executable_path = None if playwright_chromium_build() is not None else packaged_chromium_path()
+                executable_path = executable_path or None
+                try:
+                    browser = _launch_chromium(runtime.chromium, args, executable_path)
+                except Exception as first_exc:  # noqa: BLE001 - missing browser binary
+                    fallback = packaged_chromium_path() if executable_path is None else ""
+                    if not fallback:
+                        return _chromium_skipped(url, first_exc)
                     try:
-                        context.add_cookies([dict(cookie) for cookie in cookies])
-                    except Exception:  # noqa: BLE001 - a bad cookie must not kill the rung
-                        pass
-                nav_blocked: dict[str, str | None] = {"target": None}
+                        browser = _launch_chromium(runtime.chromium, args, fallback)
+                    except Exception as exc:  # noqa: BLE001
+                        return _chromium_skipped(url, exc)
+
+            owns_context = True
+            context = None
+            page = None
+            reused_lent_tab = False
+            try:
+                existing_contexts = list(getattr(browser, "contexts", None) or [])
+                if attached_cdp and lent_urls:
+                    lent_set = {_normalize_tab_url(u) for u in lent_urls if u}
+                    want = _normalize_tab_url(url)
+                    if want in lent_set:
+                        for ctx in existing_contexts:
+                            for candidate_page in list(getattr(ctx, "pages", None) or []):
+                                if _normalize_tab_url(getattr(candidate_page, "url", "")) == want:
+                                    page = candidate_page
+                                    context = ctx
+                                    owns_context = False
+                                    reused_lent_tab = True
+                                    break
+                            if reused_lent_tab:
+                                break
+
+                if reused_lent_tab and page is not None:
+                    html = sanitize_html_for_extract(page.content())
+                    page_url = str(getattr(page, "url", "") or url)
+                    block_class = classify(200, {"content-type": "text/html"}, html, "text/html")
+                    outcome = StageOutcome(
+                        stage="chromium",
+                        block_class=block_class,
+                        status=200,
+                        url=page_url,
+                        title=page.title(),
+                        http_headers={"content-type": "text/html"},
+                        signals=["via cdp lent-tab"],
+                    )
+                    if block_class == "ok":
+                        outcome.content = extract_text(html.encode("utf-8"), page_url)
+                    outcome.elapsed_ms = round((time.monotonic() - started) * 1000, 1)
+                    return outcome
+
+                if attached_cdp and existing_contexts:
+                    context = existing_contexts[0]
+                    owns_context = False
+                else:
+                    context = browser.new_context(
+                        locale=browser_locale,
+                        timezone_id=zone,
+                        viewport={"width": 1440, "height": 900},
+                    )
+                    if cookies:
+                        try:
+                            context.add_cookies([dict(cookie) for cookie in cookies])
+                        except Exception:  # noqa: BLE001 - a bad cookie must not kill the rung
+                            pass
+                nav_blocked: dict[str, str | None] = {"target": None, "reason": None}
                 seen_navigation = {"done": False}
 
                 def _guard(route: Any, request: Any) -> None:
-                    """Abort navigations to non-public hosts (redirect-hop SSRF).
-
-                    Only navigation requests are checked: subresources are
-                    already constrained by the navigation target's page, and
-                    checking every request would pay a DNS resolution per
-                    subresource on a rung that exists to pass bot challenges.
-                    The first navigation is the requested URL itself, which the
-                    caller (Hermes) already vetted, so it is exempt; every
-                    later navigation (redirects, in-page navigations) is
-                    checked and aborted when its host is not public.
-                    """
+                    """Abort navigations to non-public or policy-disallowed hosts."""
                     try:
                         is_nav = bool(request.is_navigation_request())
                     except Exception:  # noqa: BLE001 - a faked request is not a navigation
@@ -769,15 +858,26 @@ def chromium_stage(
                             return
                         if target and not _is_public_http_target(target):
                             nav_blocked["target"] = target
+                            nav_blocked["reason"] = f"navigation to non-public URL blocked by SSRF guard: {target}"
                             route.abort("blockedbyclient")
                             return
+                        if target and settings:
+                            from .config import domain_policy_reason
+
+                            pol = domain_policy_reason(target, settings)
+                            if pol:
+                                nav_blocked["target"] = target
+                                nav_blocked["reason"] = pol
+                                route.abort("blockedbyclient")
+                                return
                     route.continue_()
 
-                try:
-                    context.route("**/*", _guard)
-                except Exception:  # noqa: BLE001 - a context without routing stays unguarded
-                    pass
                 page = context.new_page()
+                guard_target = page if attached_cdp else context
+                try:
+                    guard_target.route("**/*", _guard)
+                except Exception:  # noqa: BLE001 - a page/context without routing stays unguarded
+                    pass
                 try:
                     try:
                         response = page.goto(
@@ -785,13 +885,12 @@ def chromium_stage(
                         )
                     except Exception as goto_exc:
                         if nav_blocked["target"]:
-                            # A blocked navigation is a policy stop, not a rung
-                            # failure: never report it as a generic error or climb.
                             return StageOutcome(
                                 stage="chromium",
                                 block_class="policy_blocked",
                                 url=url,
-                                error=(
+                                error=nav_blocked["reason"]
+                                or (
                                     "navigation to non-public URL blocked by SSRF guard: "
                                     f"{nav_blocked['target']}"
                                 ),
@@ -801,12 +900,30 @@ def chromium_stage(
                         page.wait_for_load_state("networkidle", timeout=3_000)
                     except Exception:  # noqa: BLE001 - busy pages never reach networkidle
                         pass
+                    html = page.content()
+                    if _looks_like_js_shell(
+                        html[:20_000].lower(), len(html.encode("utf-8", errors="replace"))
+                    ):
+                        remaining_ms = int((timeout - (time.monotonic() - started)) * 1000)
+                        wait_fn = getattr(page, "wait_for_function", None)
+                        if callable(wait_fn) and remaining_ms >= 1500:
+                            try:
+                                wait_fn(
+                                    "() => Boolean(document.body && document.body.innerText && document.body.innerText.trim().length > 80)",
+                                    timeout=min(4_000, remaining_ms),
+                                )
+                                html = page.content()
+                            except Exception:  # noqa: BLE001 - timeout waiting for hydration
+                                pass
+                    html = sanitize_html_for_extract(html)
                     status = response.status if response is not None else 0
                     headers = response.all_headers() if response is not None else {}
-                    html = page.content()
                     block_class = classify(
                         status, headers, html, headers.get("content-type", "text/html")
                     )
+                    stage_signals = signals(headers, html.encode("utf-8", errors="replace"))
+                    if attached_cdp and "via cdp" not in stage_signals:
+                        stage_signals.append("via cdp")
                     outcome = StageOutcome(
                         stage="chromium",
                         block_class=block_class,
@@ -814,22 +931,29 @@ def chromium_stage(
                         url=page.url,
                         title=page.title(),
                         http_headers={key.lower(): value for key, value in headers.items()},
-                        signals=signals(headers, html.encode("utf-8", errors="replace")),
+                        signals=stage_signals,
                     )
                     if block_class == "ok":
                         outcome.content = extract_text(html.encode("utf-8"), page.url)
                     outcome.elapsed_ms = round((time.monotonic() - started) * 1000, 1)
                     return outcome
                 finally:
+                    if page is not None and not reused_lent_tab:
+                        try:
+                            page.close()
+                        except Exception:  # noqa: BLE001
+                            pass
+            finally:
+                if context is not None and owns_context:
                     try:
                         context.close()
                     except Exception:  # noqa: BLE001
                         pass
-            finally:
-                try:
-                    browser.close()
-                except Exception:  # noqa: BLE001
-                    pass
+                if browser is not None and not attached_cdp:
+                    try:
+                        browser.close()
+                    except Exception:  # noqa: BLE001
+                        pass
     except Exception as exc:  # noqa: BLE001 - launching the runtime itself failed
         return StageOutcome(
             stage="chromium", block_class="error", url=url, error=f"chromium failed: {exc}"
@@ -979,7 +1103,48 @@ def fetch(
 
     stages: list[dict[str, Any]] = []
     domain = parsed.netloc.lower()
+    repo_fast_path = bool(settings.get("repo_fast_path", True))
+    cdp_url = str(settings.get("cdp_url") or "").strip()
+
+    from .config import domain_policy_reason
+
+    domain_err = domain_policy_reason(url, settings)
+    if domain_err:
+        if store is not None:
+            store.domain_memory_put(domain, "policy_blocked", None, signals=[domain_err])
+        return _item(
+            url=url,
+            stage="policy",
+            block_class="policy_blocked",
+            error=domain_err,
+            stages=[],
+            blocked_by_policy=True,
+            content=domain_err,
+        )
+
     try:
+        if repo_fast_path:
+            from .repo_fetch import fetch_repo_url
+
+            repo_outcome = fetch_repo_url(
+                url,
+                client=client,
+                token=str(settings.get("GITHUB_TOKEN") or ""),
+                timeout=HTTP_TIMEOUT_SECONDS,
+            )
+            if repo_outcome is not None:
+                return _item(
+                    url=repo_outcome.url or url,
+                    stage=repo_outcome.stage,
+                    block_class=repo_outcome.block_class,
+                    title=repo_outcome.title,
+                    content=repo_outcome.content,
+                    error=repo_outcome.error,
+                    stages=[repo_outcome.report()],
+                    blocked_by_policy=False,
+                    status=repo_outcome.status,
+                )
+
         allowed, rule = robots_allowed(url, store=store, client=client)
         if not allowed:
             message = f"robots.txt disallows {parsed.path or '/'} for Sluice ({rule})"
@@ -1004,9 +1169,23 @@ def fetch(
             stage = STAGES[index]
             started = time.monotonic()
             if stage == "http":
-                outcome = http_stage(url, client=client, sleep=sleep)
+                outcome = http_stage(
+                    url, client=client, sleep=sleep, prefer_markdown=repo_fast_path
+                )
             elif stage == "chromium":
-                outcome = (chromium or chromium_stage)(url, cookies=cookies)
+                chrome_fn = chromium or chromium_stage
+                chrome_kwargs: dict[str, Any] = {"cookies": cookies}
+                if cdp_url:
+                    chrome_kwargs["cdp_url"] = cdp_url
+                    if store is not None:
+                        lent_rows = store.lent_tabs()
+                        if lent_rows:
+                            chrome_kwargs["lent_urls"] = [r["url"] for r in lent_rows if r.get("url")]
+                if chrome_fn is chromium_stage and (
+                    settings.get("allowed_domains") or settings.get("blocked_domains")
+                ):
+                    chrome_kwargs["settings"] = settings
+                outcome = chrome_fn(url, **chrome_kwargs)
             else:
                 outcome = (camofox or camofox_stage)(
                     url, base_url=str(settings.get("camofox_url") or "http://localhost:9377")
@@ -1020,6 +1199,19 @@ def fetch(
             if outcome.skipped:
                 continue
             last_real = outcome
+
+            redir_err = domain_policy_reason(outcome.url or url, settings)
+            if redir_err:
+                return _item(
+                    url=outcome.url or url,
+                    stage=outcome.stage,
+                    block_class="policy_blocked",
+                    error=redir_err,
+                    content=redir_err,
+                    stages=stages,
+                    blocked_by_policy=True,
+                    status=outcome.status,
+                )
 
             # A policy header on the response we just read stops the ladder even when the
             # body itself is usable: X-Robots-Tag and Content-Signal are the site's answer.
@@ -1192,6 +1384,48 @@ def _retry_after(headers: Mapping[str, str]) -> float | None:
     return retry_after_seconds(headers)
 
 
+_SENSITIVE_TEXT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{8,}"), "Bearer [REDACTED]"),
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"), "[REDACTED]"),
+    (re.compile(r"\bghp_[A-Za-z0-9]{20,}\b"), "[REDACTED]"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED]"),
+)
+
+
+def redact_sensitive_text(text: str) -> str:
+    """Redact common bearer tokens and API-key patterns from extracted output or diagnostics."""
+    out = str(text or "")
+    for pattern, replacement in _SENSITIVE_TEXT_PATTERNS:
+        out = pattern.sub(replacement, out)
+    return out
+
+
+def sanitize_html_for_extract(html: str) -> str:
+    """Strip typed form values, textareas, and contenteditable text before extraction."""
+    cleaned = str(html or "")
+    if not cleaned:
+        return ""
+    cleaned = re.sub(
+        r"(<input\b[^>]*?)\s+value\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s>]+)",
+        r"\1",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        r"(<textarea\b[^>]*>).*?(</textarea>)",
+        r"\1\2",
+        cleaned,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    cleaned = re.sub(
+        r"(<([a-z0-9]+)\b[^>]*\bcontenteditable(?:\s*=\s*(?:\"true\"|'true'|true))?[^>]*>).*?(</\2>)",
+        r"\1\3",
+        cleaned,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    return cleaned
+
+
 def signals(headers: Mapping[str, str], body: bytes | str) -> list[str]:
     """Short, human-readable markers for the pane's per-domain block report."""
     head = _lower_headers(headers)
@@ -1208,7 +1442,7 @@ def signals(headers: Mapping[str, str], body: bytes | str) -> list[str]:
         "x-robots-tag",
     ):
         if head.get(key):
-            found.append(f"{key}: {head[key][:60]}")
+            found.append(f"{key}: {redact_sensitive_text(head[key][:60])}")
     cookie_header = head.get("set-cookie", "")
     for token in _COOKIE_MARKERS:
         if token in cookie_header:
@@ -1233,26 +1467,49 @@ def extract_text(body: bytes | str, url: str = "") -> str:
     try:
         from trafilatura import extract as trafilatura_extract
 
-        text = trafilatura_extract(
-            html,
-            url=url or None,
-            include_comments=False,
-            include_tables=True,
-            favor_recall=True,
-        )
+        try:
+            text = trafilatura_extract(
+                html,
+                url=url or None,
+                include_comments=False,
+                include_tables=True,
+                favor_recall=True,
+                output_format="markdown",
+            )
+        except TypeError:
+            text = trafilatura_extract(
+                html,
+                url=url or None,
+                include_comments=False,
+                include_tables=True,
+                favor_recall=True,
+            )
     except Exception:  # noqa: BLE001 - extraction is best effort
         text = None
     if text and text.strip():
-        return text.strip()
-    return clean_html(html)
+        return redact_sensitive_text(text.strip())
+    return redact_sensitive_text(clean_html(html))
 
 
 def clean_html(html: str) -> str:
     """Strip tags and scripts, keep block boundaries, collapse whitespace.
 
-    The fallback for pages trafilatura rejects (a one-paragraph status page, a listing); it
-    is deliberately dumb, and it never returns markup.
+    When a single ``<main>`` or ``<article>`` holds >= 80 chars of visible text, scopes
+    extraction to that region so nav/footer chrome is omitted.
     """
+    scoped = html
+    for tag in ("main", "article"):
+        matches = re.findall(
+            rf"<{tag}\b[^>]*>(.*?)</{tag}>", html, flags=re.IGNORECASE | re.DOTALL
+        )
+        if len(matches) == 1:
+            candidate = _strip_html_blocks(matches[0])
+            if len(candidate) >= 80:
+                return candidate
+    return _strip_html_blocks(scoped)
+
+
+def _strip_html_blocks(html: str) -> str:
     text = re.sub(
         r"<(script|style|noscript|template)\b.*?</\1>",
         " ",

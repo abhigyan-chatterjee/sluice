@@ -42,6 +42,7 @@ SIGNUP_URLS: dict[str, str] = {
     "TAVILY_API_KEY": "https://app.tavily.com/home",
     "KEENABLE_API_KEY": "https://keenable.ai",
     "BRAVE_API_KEY": "https://api-dashboard.search.brave.com/app/keys",
+    "GEMINI_API_KEY": "https://aistudio.google.com/apikey",
     "PERPLEXITY_API_KEY": "https://www.perplexity.ai/account/api",
     "XAI_API_KEY": "https://console.x.ai",
     "DEEPSEEK_API_KEY": "https://platform.deepseek.com/api_keys",
@@ -57,6 +58,7 @@ VENDOR_LABELS: dict[str, str] = {
     "tavily": "Tavily",
     "keenable": "Keenable",
     "brave": "Brave Search",
+    "gemini": "Gemini",
     "perplexity": "Perplexity",
     "deepseek": "DeepSeek",
     "tinyfish": "TinyFish",
@@ -239,7 +241,13 @@ def http_failure(
             kind="policy",
         )
     if status == 404:
-        return failure(f"{label} has no content for that request (HTTP 404)", status=status, kind="not_found")
+        return failure(
+            f"{label} has no content for that request (HTTP 404): {snippet}"
+            if snippet
+            else f"{label} has no content for that request (HTTP 404)",
+            status=status,
+            kind="not_found",
+        )
     if status == 429:
         wait = f" Retry-After: {retry_after:.0f}s." if retry_after else ""
         return failure(

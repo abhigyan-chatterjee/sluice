@@ -1,5 +1,5 @@
 name: sluice-search
-version: "1.0.0"
+version: "1.1.0"
 description: "Tiered free-first web search and extraction router and backend manager for Hermes"
 author: Abhigyan Chatterjee
 license: MIT
@@ -19,25 +19,52 @@ capabilities: []
 # task ids. Provenance for a maintainer lives in the source docstrings, not here.
 config_schema:
   tier_order: {type: str, default: "local,keyless,free,paid", label: "Tier order", description: "Order in which cost tiers are tried, cheapest first. A comma-separated subset of local, keyless, free and paid."}
+  routing_mode: {type: str, default: "auto", label: "Routing mode", description: "Auto sorts by tier order and latency; custom follows your explicit provider routing order."}
+  routing_order: {type: str, default: "", label: "Custom routing order", description: "Comma-separated provider or slot IDs (e.g. searxng:local,exa:keyless,gemini:keyed) used when routing mode is custom."}
+  disabled_providers: {type: str, default: "", label: "Disabled providers", description: "Comma-separated provider or slot IDs excluded from search routing."}
   keyless_enabled: {type: bool, default: true, label: "Keyless tiers", description: "Allow the public anonymous engines that need no API key: ddgs, and the keyless modes of Exa, Parallel, Firecrawl, Tavily and Keenable."}
-  per_backend_budget_ms: {type: int, default: 2500, label: "Per-backend budget (ms)", description: "How long one backend gets to answer before the next candidate is tried."}
-  total_budget_ms: {type: int, default: 8000, label: "Total budget (ms)", description: "How long one whole search may take across every backend it tries."}
-  search_ttl_general: {type: int, default: 900, label: "Search TTL, general (s)", description: "How long a cached search result stays fresh for ordinary queries."}
+  per_backend_budget_ms: {type: int, default: 4500, label: "Per-backend budget (ms)", description: "How long one backend gets to answer before the next candidate is tried."}
+  total_budget_ms: {type: int, default: 15000, label: "Total budget (ms)", description: "How long one whole search may take across every backend it tries."}
+  search_ttl_general: {type: int, default: 1800, label: "Search TTL, general (s)", description: "How long a cached search result stays fresh for ordinary queries."}
   search_ttl_news: {type: int, default: 300, label: "Search TTL, news (s)", description: "How long a cached search result stays fresh for news queries, which go stale faster."}
   extract_ttl: {type: int, default: 3600, label: "Extract TTL (s)", description: "How long extracted page content is cached, per URL and format."}
-  negative_ttl: {type: int, default: 60, label: "Negative cache TTL (s)", description: "How long a URL that failed to fetch is remembered as failed, so it is not retried immediately."}
+  negative_ttl: {type: int, default: 60, label: "Negative cache TTL (s)", description: "How long a transient fetch failure (rate limit, timeout, 5xx) is remembered before retrying."}
+  negative_ttl_hard: {type: int, default: 300, label: "Hard negative TTL (s)", description: "How long a hard fetch failure (401, 402, 403, 404, policy block) is remembered before retrying."}
   domain_memory_ttl: {type: int, default: 86400, label: "Domain memory TTL (s)", description: "How long a domain that answered with a bot challenge is remembered, so the browser stage is used straight away next time."}
   circuit_failures: {type: int, default: 3, label: "Circuit failures", description: "Consecutive failures that take a backend out of rotation."}
-  circuit_open_seconds: {type: int, default: 900, label: "Circuit open (s)", description: "How long a backend stays out of rotation after it trips the failure limit."}
+  circuit_open_seconds: {type: int, default: 300, label: "Circuit open (s)", description: "How long a backend stays out of rotation after it trips the failure limit."}
   circuit_quota_seconds: {type: int, default: 3600, label: "Quota open (s)", description: "How long a backend stays out of rotation after it reports its quota is exhausted."}
   cache_max_mb: {type: int, default: 200, label: "Cache cap (MB)", description: "Size at which the cache starts evicting its least recently used entries."}
+  usage_retention_days: {type: int, default: 30, label: "Usage retention (days)", description: "How many days of per-call usage history to keep in SQLite before pruning."}
   searxng_url: {type: str, default: "", label: "SearXNG URL", description: "Base URL of a SearXNG instance you run yourself, with search.formats set to [html, json]. Leave empty to disable the local tier. A malformed URL is refused with the reason."}
+  exa_search_type: {type: str, default: "auto", label: "Exa search type", description: "Exa keyed search mode: auto, fast, instant, neural, keyword, or deep."}
+  parallel_mode: {type: str, default: "fast", label: "Parallel search mode", description: "Parallel keyed search mode: fast, one-shot, or agentic."}
+  tavily_search_depth: {type: str, default: "basic", label: "Tavily search depth", description: "Tavily search depth: ultra-fast, fast, basic, or advanced."}
+  perplexity_context_size: {type: str, default: "low", label: "Perplexity context size", description: "Perplexity search context size: low, medium, or high."}
+  gemini_model: {type: str, default: "gemini-3.5-flash-lite", label: "Gemini search model", description: "Gemini model used for Google Search grounding (default gemini-3.5-flash-lite)."}
+  repo_fast_path: {type: bool, default: true, label: "Repo & Markdown fast path", description: "Use the GitHub REST API for public repository URLs and request text/markdown when sites support it."}
+  cdp_url: {type: str, default: "", label: "Local Chrome CDP URL", description: "Optional loopback Chrome DevTools Protocol address (e.g. http://127.0.0.1:9222) to attach Stage 2 to a local Chrome browser you run yourself."}
+  vendor_extract_fallback: {type: bool, default: false, label: "Vendor extract fallback", description: "Fall back to enabled provider extract APIs in your routing order when local HTTP and Chromium fail to render a page. Never overrides policy, auth, paywall, forbidden, rate-limit, or challenge stops."}
+  allowed_domains: {type: str, default: "", label: "Allowed domains", description: "Optional comma-separated domains or wildcards (e.g. github.com, *.python.org). When set, extraction only fetches matching hosts."}
+  blocked_domains: {type: str, default: "", label: "Blocked domains", description: "Comma-separated domains or wildcards that extraction always refuses before making a network request."}
+  handoffs_enabled: {type: bool, default: true, label: "Human-in-the-loop handoffs", description: "Queue a WAIT card in Sluice Desktop when extraction hits login, payment, or a bot challenge so you can complete it yourself and click Continue."}
+  adaptive_routing: {type: bool, default: true, label: "Adaptive provider decision model", description: "Score providers within each tier by query intent, rolling reliability, latency EMA, and result quality."}
+  search_fanout: {type: int, default: 1, label: "Parallel fan-out providers", description: "Number of top providers to query concurrently and merge via Reciprocal Rank Fusion (1 = sequential free-first, 2 or 3 = multi-provider fusion)."}
+  reranker_mode: {type: str, default: "local", label: "Result re-ranker", description: "Result ranking engine: local (zero-latency BM25/RRF, or active ML decision model when enabled), decision (force ML decision model), llamacpp (local cross-encoder GGUF), off, gemini, cohere, jina, or ollama."}
+  reranker_model: {type: str, default: "", label: "Re-ranker model override", description: "Optional model override for the selected model re-ranker (e.g. gemini-3.5-flash-lite, rerank-v3.5, jina-reranker-v2-base-multilingual, or an Ollama model)."}
+  reranker_ollama_url: {type: str, default: "http://127.0.0.1:11434", label: "Local Ollama URL", description: "Loopback Ollama base URL used when Result re-ranker is set to ollama."}
+  decision_model_provider: {type: str, default: "off", label: "ML decision model provider", description: "Optional System-1 ML decision model that scores active providers with choice probabilities: off, gemini, openai, typesafe, or llamacpp."}
+  decision_model: {type: str, default: "", label: "Decision model name", description: "Optional model override (defaults: gemini-decision-1, gpt-6-luna, jev-latest, or LiquidAI/d1-2B-GGUF for llama.cpp)."}
+  decision_local_url: {type: str, default: "http://127.0.0.1:9931", label: "Local decision server URL", description: "Loopback URL for a local llama.cpp or Transformers /v1/systemone decision server (default http://127.0.0.1:9931)."}
+  reranker_llamacpp_url: {type: str, default: "http://127.0.0.1:9932", label: "Local llama.cpp reranker URL", description: "Loopback URL for llama-server --reranking (/v1/rerank, default http://127.0.0.1:9932)."}
+  reranker_llamacpp_model: {type: str, default: "ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF", label: "Local cross-encoder GGUF", description: "Hugging Face GGUF repo for llama-server --reranking (e.g. ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF, gpustack/bge-reranker-v2-m3-GGUF, or ggml-org-dev/jina-reranker-v1-tiny-en-GGUF)."}
   plan_exa: {type: str, default: "free", label: "Plan: Exa", description: "Whether your Exa key is on the free allowance or a paid plan. This only affects routing order."}
   plan_parallel: {type: str, default: "paid", label: "Plan: Parallel", description: "Whether your Parallel key is on the free allowance or a paid plan. This only affects routing order."}
   plan_firecrawl: {type: str, default: "free", label: "Plan: Firecrawl", description: "Whether your Firecrawl key is on the free allowance or a paid plan. This only affects routing order."}
   plan_tavily: {type: str, default: "free", label: "Plan: Tavily", description: "Whether your Tavily key is on the free allowance or a paid plan. This only affects routing order."}
   plan_keenable: {type: str, default: "paid", label: "Plan: Keenable", description: "Whether your Keenable key is on the free allowance or a paid plan. This only affects routing order."}
   plan_brave: {type: str, default: "free", label: "Plan: Brave", description: "Whether your Brave key is on the free allowance or a paid plan. This only affects routing order."}
+  plan_gemini: {type: str, default: "paid", label: "Plan: Gemini", description: "Whether your Gemini key is on the free allowance or a paid plan. This only affects routing order."}
   plan_perplexity: {type: str, default: "paid", label: "Plan: Perplexity", description: "Whether your Perplexity key is on the free allowance or a paid plan. This only affects routing order."}
   plan_xai: {type: str, default: "paid", label: "Plan: xAI", description: "Whether your xAI key is on the free allowance or a paid plan. This only affects routing order."}
   plan_deepseek: {type: str, default: "paid", label: "Plan: DeepSeek", description: "Whether your DeepSeek key is on the free allowance or a paid plan. This only affects routing order."}
@@ -48,6 +75,7 @@ config_schema:
   tavily_api_key: {type: secret, env: TAVILY_API_KEY, description: "Tavily API key. Optional: the keyless tier works without one."}
   keenable_api_key: {type: secret, env: KEENABLE_API_KEY, description: "Keenable API key. Optional: the public endpoint works without one."}
   brave_api_key: {type: secret, env: BRAVE_API_KEY, description: "Brave Search API key. This is not the same key as BRAVE_SEARCH_API_KEY."}
+  gemini_api_key: {type: secret, env: GEMINI_API_KEY, description: "Google Gemini API key for Google Search grounding."}
   perplexity_api_key: {type: secret, env: PERPLEXITY_API_KEY, description: "Perplexity API key."}
   xai_api_key: {type: secret, env: XAI_API_KEY, description: "xAI API key. Search through xAI is LLM-mediated and can be unreliable."}
   deepseek_api_key: {type: secret, env: DEEPSEEK_API_KEY, description: "DeepSeek API key. Paid, and billed per successful request."}

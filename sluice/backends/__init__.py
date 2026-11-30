@@ -34,6 +34,7 @@ BACKEND_MODULES: tuple[str, ...] = (
     "tavily",
     "keenable",
     "brave",
+    "gemini",
     "perplexity",
     "deepseek",
     "tinyfish",
@@ -88,6 +89,18 @@ class BackendSpec:
     @property
     def keyless_capable(self) -> bool:
         return self.id in KEYLESS_VENDORS and "keyless" in self.tiers
+
+
+@dataclass(frozen=True)
+class BackendSlot:
+    """One routable access mode for a backend (e.g. ``exa:keyless`` or ``exa:keyed``)."""
+
+    slot_id: str
+    vendor: str
+    mode: str
+    tier: str
+    available: bool
+    missing: str = ""
 
 
 class Backend:
@@ -162,33 +175,103 @@ class Backend:
             return "free" if plan == "free" else "paid"
         return ""
 
+    def slots(self, plan: str = "paid") -> list[BackendSlot]:
+        """All access-mode slots this backend can serve, cheapest first."""
+        from ._http import missing_key_message
+
+        vendor = self.spec.id
+        keyed_tier = "free" if plan == "free" else "paid"
+        if self.spec.secret_env and self.keyless_capable:
+            keyless_ok = self.keyless_enabled
+            keyed_ok = bool(self.key)
+            return [
+                BackendSlot(
+                    slot_id=f"{vendor}:keyless",
+                    vendor=vendor,
+                    mode="keyless",
+                    tier="keyless",
+                    available=keyless_ok,
+                    missing="" if keyless_ok else "keyless tier is disabled",
+                ),
+                BackendSlot(
+                    slot_id=f"{vendor}:keyed",
+                    vendor=vendor,
+                    mode="keyed",
+                    tier=keyed_tier,
+                    available=keyed_ok,
+                    missing="" if keyed_ok else missing_key_message(self.spec.secret_env, vendor),
+                ),
+            ]
+        if self.keyless_capable:
+            keyless_ok = self.keyless_enabled
+            return [
+                BackendSlot(
+                    slot_id=f"{vendor}:keyless",
+                    vendor=vendor,
+                    mode="keyless",
+                    tier="keyless",
+                    available=keyless_ok,
+                    missing="" if keyless_ok else f"{self.spec.label} keyless tier is disabled",
+                )
+            ]
+        if self.spec.secret_env:
+            keyed_ok = bool(self.key)
+            return [
+                BackendSlot(
+                    slot_id=f"{vendor}:keyed",
+                    vendor=vendor,
+                    mode="keyed",
+                    tier=keyed_tier,
+                    available=keyed_ok,
+                    missing="" if keyed_ok else missing_key_message(self.spec.secret_env, vendor),
+                )
+            ]
+        mode = self.mode()
+        return [
+            BackendSlot(
+                slot_id=f"{vendor}:{mode or 'local'}",
+                vendor=vendor,
+                mode=mode or "local",
+                tier=self.tier(plan) or self.spec.cheapest_tier,
+                available=mode != "unavailable",
+                missing=self.missing_message(),
+            )
+        ]
+
     def cost_per_call(self) -> float:
         return KNOWN_PRICE_PER_CALL_USD.get(self.spec.id, 0.0)
 
     # ── capabilities ────────────────────────────────────────────────────────────
 
-    def probe(self) -> dict[str, Any]:
+    def probe(self, *, mode: str | None = None, store: Any = None) -> dict[str, Any]:
         """Cheap health check: one tiny real call, or the configuration error."""
-        missing = self.missing_message()
-        if missing:
-            return {"ok": False, "skipped": True, "error": missing, "mode": "unavailable"}
+        if mode is None:
+            missing = self.missing_message()
+            if missing:
+                return {"ok": False, "skipped": True, "error": missing, "mode": "unavailable"}
         if "search" not in self.capabilities:
             return {
                 "ok": False,
                 "skipped": True,
                 "error": f"{self.spec.label} has no search capability",
-                "mode": self.mode(),
+                "mode": mode or self.mode(),
             }
+        call_kwargs: dict[str, Any] = {}
+        if mode is not None:
+            call_kwargs["mode"] = mode
+            if self.spec.id == "searxng" and store is not None:
+                call_kwargs["store"] = store
         try:
-            result = self.search("sluice probe", limit=1)
+            result = self.search("sluice probe", limit=1, **call_kwargs)
         except NotImplementedError as exc:  # pragma: no cover - contract guard
-            return {"ok": False, "error": str(exc), "mode": self.mode()}
+            return {"ok": False, "error": str(exc), "mode": mode or self.mode()}
+        effective_mode = mode or self.mode()
         if result.get("ok"):
-            return {"ok": True, "error": None, "mode": self.mode(), "results": len(result.get("results") or [])}
+            return {"ok": True, "error": None, "mode": effective_mode, "results": len(result.get("results") or [])}
         return {
             "ok": False,
             "error": result.get("error") or "probe failed",
-            "mode": self.mode(),
+            "mode": effective_mode,
             "quota": bool(result.get("quota")),
         }
 
@@ -236,6 +319,7 @@ def _class_stem(backend_id: str) -> str:
         "tavily": "Tavily",
         "keenable": "Keenable",
         "brave": "Brave",
+        "gemini": "Gemini",
         "perplexity": "Perplexity",
         "deepseek": "Deepseek",
         "tinyfish": "Tinyfish",

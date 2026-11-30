@@ -29,6 +29,7 @@ EXPECTED_SECRET_ENVS = [
     "TAVILY_API_KEY",
     "KEENABLE_API_KEY",
     "BRAVE_API_KEY",
+    "GEMINI_API_KEY",
     "PERPLEXITY_API_KEY",
     "XAI_API_KEY",
     "DEEPSEEK_API_KEY",
@@ -91,7 +92,7 @@ def plugin_module():
 def test_package_imports():
     import sluice
 
-    assert sluice.__version__ == "1.0.0"
+    assert sluice.__version__ == "1.1.0"
 
 
 def test_provider_is_constructible_without_hermes():
@@ -259,19 +260,19 @@ def test_all_twelve_vendors_are_registered():
     from sluice.backends import BACKEND_MODULES, specs
 
     registry = specs()
-    assert len(registry) == 12
+    assert len(registry) == 13
     assert list(registry) == list(BACKEND_MODULES)
 
 
 def test_tier_coverage_matches_the_design_table():
-    """DESIGN.md:143-150: local 1, keyless 6, free 4, paid 10, one entry per vendor."""
+    """local 1, keyless 6, free 5, paid 11, one entry per vendor."""
     from sluice.backends import specs
 
     counts: dict[str, int] = {}
     for vendor in specs().values():
         for tier in vendor.tiers:
             counts[tier] = counts.get(tier, 0) + 1
-    assert counts == {"local": 1, "keyless": 6, "free": 4, "paid": 10}
+    assert counts == {"local": 1, "keyless": 6, "free": 5, "paid": 11}
 
 
 def test_every_vendor_that_needs_a_key_names_one():
@@ -297,7 +298,7 @@ def _manifest_scalar(text: str, key: str) -> str | None:
 def test_manifest_required_fields():
     text = MANIFEST.read_text(encoding="utf-8")
     assert _manifest_scalar(text, "name") == "sluice-search"
-    assert _manifest_scalar(text, "version") == '"1.0.0"'
+    assert _manifest_scalar(text, "version") == '"1.1.0"'
     assert _manifest_scalar(text, "kind") == "backend"
     assert _manifest_scalar(text, "manifest_version") == "2"
     assert _manifest_scalar(text, "requires_hermes") == '">=0.22.5"'
@@ -322,6 +323,6 @@ def test_manifest_declares_the_provider_and_python_dependencies():
 
 def test_pyproject_and_manifest_agree_on_versions():
     pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "1.0.0"' in pyproject
+    assert 'version = "1.1.0"' in pyproject
     assert 'requires-python = ">=3.11"' in pyproject
     assert 'sluice-search = "sluice.cli:main"' in pyproject

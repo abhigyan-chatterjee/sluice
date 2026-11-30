@@ -43,8 +43,10 @@ state. The default suite touches no network.
 | `tests/test_scaffold.py` | package imports without Hermes, `register(ctx)` wires one provider plus the CLI command and the skill, every planned subcommand parses, the manifest declares ten secrets and the four python dependencies |
 | `tests/test_config.py` | every manifest setting has the same default in `sluice/config.py`; secret names and plan keys match |
 | `tests/test_store.py` | circuit open/close, quota window, TTL expiry, LRU eviction to the low-water mark, domain memory TTL, job lifecycle |
-| `tests/test_router.py` | tier order, free before paid, fallback on failure, total-budget error, cache hit and stale-backend invalidation, per-URL extract isolation |
-| `tests/test_ladder.py` | all nine block classes against `tests/fixtures/blocks/`, stop rules, robots parsing, `Retry-After`, provenance line |
+| `tests/test_router.py` | tier order, dual slots, free before paid, fallback on failure, total-budget error, cache hit and stale-backend invalidation, fan-out RRF, ML decision routing, per-URL extract isolation & handoffs |
+| `tests/test_ranking.py` | query intent detection, adaptive provider scoring, RRF fusion, local BM25, API/llama.cpp cross-encoder re-rankers, and System-1 ML decision models |
+| `tests/test_repo_fetch.py` | GitHub REST API repo/blob/tree/issue fast path and HTML fallback |
+| `tests/test_ladder.py` | all nine block classes against `tests/fixtures/blocks/`, stop rules, robots parsing, domain guardrails, form masking/redaction, `Retry-After`, provenance line |
 | `tests/test_backends.py` | every adapter against recorded payloads, quota mapping, MCP parsing, the ddgs loader and budget regressions, the live tests behind the flag |
 | `tests/test_cli.py` | every command runs unattended and exits non-zero on failure |
 | `tests/test_manage.py` | detection with stubbed binaries, install plans, config route, job persistence |

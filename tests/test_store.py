@@ -60,17 +60,19 @@ def test_open_store_creates_its_data_directory(tmp_path):
 
 def test_policy_defaults_match_the_plan():
     policy = StorePolicy()
-    assert policy.search_ttl_general == 900
+    assert policy.search_ttl_general == 1800
     assert policy.search_ttl_news == 300
     assert policy.extract_ttl == 3600
     assert policy.negative_ttl == 60
+    assert policy.negative_ttl_hard == 300
     assert policy.domain_memory_ttl == 86400
     assert policy.circuit_failures == 3
-    assert policy.circuit_open_seconds == 900
+    assert policy.circuit_open_seconds == 300
     assert policy.circuit_quota_seconds == 3600
     assert policy.cache_max_mb == 200
     assert policy.cache_low_water_mb == 150
     assert policy.vacuum_interval_seconds == 604800
+    assert policy.usage_retention_days == 30
 
 
 def test_policy_reads_only_integer_settings():
@@ -86,7 +88,7 @@ def test_policy_reads_only_integer_settings():
 # ── circuit breaker ─────────────────────────────────────────────────────────────────
 
 
-def test_circuit_opens_after_three_consecutive_failures_for_15_minutes(store):
+def test_circuit_opens_after_three_consecutive_failures_for_5_minutes(store):
     now = 1_000.0
     store.record_failure("exa", error="boom", now=now)
     store.record_failure("exa", error="boom", now=now + 1)
@@ -95,10 +97,21 @@ def test_circuit_opens_after_three_consecutive_failures_for_15_minutes(store):
 
     state = store.backend_state("exa")
     assert state.consecutive_failures == 3
-    assert state.circuit_open_until == now + 2 + 900
-    assert store.is_available("exa", now=now + 2 + 899) is False
-    assert store.is_available("exa", now=now + 2 + 900) is True
+    assert state.circuit_open_until == now + 2 + 300
+    assert store.is_available("exa", now=now + 2 + 299) is False
+    assert store.is_available("exa", now=now + 2 + 300) is True
     assert "circuit open" in store.circuit_reason("exa", now=now + 2)
+
+
+def test_prune_usage_removes_rows_older_than_retention(store):
+    now = 10_000_000.0
+    old = now - 31 * 86400
+    store.record_success("exa", latency_ms=10.0, now=old)
+    store.record_success("exa", latency_ms=12.0, now=now - 60)
+    assert store.backend_state("exa").calls == 2
+    deleted = store.prune_usage(now=now)
+    assert deleted == 1
+    assert store.backend_state("exa").calls == 1
 
 
 def test_a_success_resets_the_failure_count_and_the_circuit(store):
@@ -465,3 +478,30 @@ def test_database_file_has_the_schema_version_we_ship(store):
     finally:
         conn.close()
     assert {"backend_state", "usage", "cache", "domain_memory", "jobs"} <= names
+
+
+def test_lent_tabs_and_handoffs_roundtrip(store):
+    store.lend_tab("tab-1", "https://github.com/org/repo", "Repo", now=100.0)
+    tabs = store.lent_tabs()
+    assert len(tabs) == 1 and tabs[0]["target_id"] == "tab-1"
+    assert store.unlend_tab("tab-1") is True
+    assert store.lent_tabs() == []
+
+    store.domain_memory_put("app.example.com", "auth_required", None, now=100.0)
+    store.cache_put(
+        NS_EXTRACT_NEGATIVE,
+        "k1",
+        {"item": {"url": "https://app.example.com/dash", "error": "401"}},
+        300,
+        now=100.0,
+    )
+    h1 = store.create_handoff("https://app.example.com/dash", "app.example.com", "auth_required", "HTTP 401", now=100.0)
+    h2 = store.create_handoff("https://app.example.com/dash", "app.example.com", "auth_required", "HTTP 401 retry", now=105.0)
+    assert h1["id"] == h2["id"]
+    assert len(store.list_handoffs("pending")) == 1
+
+    resolved = store.resolve_handoff(h1["id"], action="continue", now=120.0)
+    assert resolved is not None and resolved["status"] == "resolved"
+    assert store.list_handoffs("pending") == []
+    assert store.domain_memory_get("app.example.com", now=120.0) is None
+    assert store.cache_get(NS_EXTRACT_NEGATIVE, "k1", now=120.0) is None

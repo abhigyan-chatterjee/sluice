@@ -42,32 +42,64 @@ fatal:
 |---|---|---|---|
 | `tier_order` | str | `local,keyless,free,paid` | Tier order, cheapest first. Subset of `local`,`keyless`,`free`,`paid`; missing tiers are appended automatically. Read by `config.tier_order()` and used as the first sort key in `Router.candidates()`. |
 | `keyless_enabled` | bool | `true` | Allow anonymous public tiers: `ddgs`, and the keyless paths of Exa, Parallel, Firecrawl, Tavily and Keenable. With it off, a backend with no key is `unavailable` and the provider reports `is_keyless_available() == False`. |
-| `per_backend_budget_ms` | int | `2500` | Default per-attempt window for one backend in one search. A backend that declares `budget_ms` gets the wider of the two. The window is passed to the adapter as its request timeout, so it bounds the call instead of being measured afterwards. It also caps the `ddgs` child-process wall clock, and it is the floor reserved for the candidates behind a widened attempt. |
-| `total_budget_ms` | int | `8000` | Wall-clock budget for one whole search, shared by every attempt. Checked before each candidate. While a candidate is still behind the current one, one `per_backend_budget_ms` window is reserved out of what remains, so one slow backend cannot consume the whole ladder; the last attempt is capped by whatever remains. When it runs out the error names the backend that was skipped. |
+| `per_backend_budget_ms` | int | `4500` | Default per-attempt window for one backend in one search. A backend that declares `budget_ms` gets the wider of the two. The window is passed to the adapter as its request timeout, so it bounds the call instead of being measured afterwards. It also caps the `ddgs` child-process wall clock, and it is the floor reserved for the candidates behind a widened attempt. |
+| `total_budget_ms` | int | `15000` | Wall-clock budget for one whole search, shared by every attempt. Checked before each candidate. While a candidate is still behind the current one, one `per_backend_budget_ms` window is reserved out of what remains, so one slow backend cannot consume the whole ladder; the last attempt is capped by whatever remains. When it runs out the error names the backend that was skipped. |
+| `routing_mode` | str | `auto` | `auto` sorts by tier order, adaptive/ML decision score, and latency; `custom` follows `routing_order`. |
+| `routing_order` | str | `""` | Comma-separated provider or slot IDs (e.g. `exa:keyless,gemini:keyed`) used when `routing_mode` is `custom`. |
+| `disabled_providers` | str | `""` | Comma-separated provider or slot IDs excluded from search routing. |
+| `exa_search_type` | str | `auto` | Exa keyed search mode: `auto`, `fast`, `instant`, `neural`, `keyword`, or `deep`. |
+| `parallel_mode` | str | `fast` | Parallel keyed search mode: `fast`, `one-shot`, or `agentic`. |
+| `tavily_search_depth` | str | `basic` | Tavily search depth: `ultra-fast`, `fast`, `basic`, or `advanced`. |
+| `perplexity_context_size` | str | `low` | Perplexity search context size: `low`, `medium`, or `high`. |
+| `gemini_model` | str | `gemini-3.5-flash-lite` | Gemini model used for Google Search grounding. |
 
-Routing is sequential. There is no parallel fan-out and no result fusion in 1.0.0.
-
-The global default is a 2500 ms window per attempt and an 8000 ms budget per search. A
+The global default is a 4500 ms window per attempt and a 15000 ms budget per search. A
 backend may declare a wider window of its own, and `ddgs` does: it runs a local multi-engine
-scrape rather than an API call, and a live call regularly exceeds the 2500 ms default. A
+scrape rather than an API call, and a live call regularly exceeds the 4500 ms default. A
 declared window only widens that one attempt, and the router keeps a default window in
-reserve for whatever is behind it: with the defaults `ddgs` gets 5500 ms and the next
-candidate still gets 2500 ms. Raise `total_budget_ms` to give `ddgs` its whole declared
-8000 ms.
+reserve for whatever is behind it.
+
+## Ranking, ML decision models, and re-ranker settings
+
+| Key | Type | Default | Effect |
+|---|---|---|---|
+| `adaptive_routing` | bool | `true` | Score providers within each tier by query intent, rolling reliability, latency EMA, and result quality. |
+| `search_fanout` | int | `1` | Top providers to query concurrently (`1` = sequential free-first, `2` or `3` = parallel RRF fusion). |
+| `decision_model_provider` | str | `off` | Optional System-1 ML decision model: `off`, `gemini` (`gemini-decision-1`), `openai` (`gpt-6-luna`), `typesafe` (`jev-latest`), or loopback `llamacpp` (`/v1/systemone`). |
+| `decision_model` | str | `""` | Optional model override for `decision_model_provider` (defaults to provider's System-1 model or `LiquidAI/d1-2B-GGUF`). |
+| `decision_local_url` | str | `http://127.0.0.1:9931` | Loopback URL for a local `llama.cpp` or Transformers `/v1/systemone` decision server. |
+| `reranker_mode` | str | `local` | Result ranking engine: `local` (BM25/RRF, or active ML decision model when enabled), `decision` (force ML decision model), `llamacpp` (local cross-encoder GGUF), `off`, `gemini`, `cohere`, `jina`, or `ollama`. |
+| `reranker_model` | str | `""` | Optional model override for `gemini`, `cohere`, `jina`, or `ollama` re-rankers. |
+| `reranker_ollama_url` | str | `http://127.0.0.1:11434` | Loopback Ollama base URL when `reranker_mode` is `ollama`. |
+| `reranker_llamacpp_url` | str | `http://127.0.0.1:9932` | Loopback URL for `llama-server --reranking` (`/v1/rerank`). |
+| `reranker_llamacpp_model` | str | `ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF` | Hugging Face GGUF repo for local cross-encoder re-ranking. |
+
+## Extraction, CDP, guardrails, and handoffs
+
+| Key | Type | Default | Effect |
+|---|---|---|---|
+| `repo_fast_path` | bool | `true` | Use the GitHub REST API for public `github.com` repos/files/issues and negotiate `Accept: text/markdown`. |
+| `cdp_url` | str | `""` | Optional loopback Chrome DevTools Protocol URL (e.g. `http://127.0.0.1:9222`) for Stage 2 attachment and tab lending. |
+| `vendor_extract_fallback` | bool | `false` | Fall back to enabled vendor extract APIs on `js_required` or `error` (never overrides policy/auth/paywall/challenge/rate-limit stops). |
+| `allowed_domains` | str | `""` | Optional comma-separated hostnames or wildcards (`*.python.org`) restricting extraction. |
+| `blocked_domains` | str | `""` | Comma-separated hostnames or wildcards always refused before network requests. |
+| `handoffs_enabled` | bool | `true` | Queue a `WAIT` card in Sluice Desktop when extraction hits login, payment, or a bot challenge. |
 
 ## Cache and circuit settings
 
 | Key | Type | Default | Effect |
 |---|---|---|---|
-| `search_ttl_general` | int (s) | `900` | TTL for cached searches whose query class is `general` or `docs` (namespace `search:general`). |
+| `search_ttl_general` | int (s) | `1800` | TTL for cached searches whose query class is `general` or `docs` (namespace `search:general`). |
 | `search_ttl_news` | int (s) | `300` | TTL for queries classified `news` (namespace `search:news`). Classification is a word-list check in `sluice/router.py`; it never leaves the machine. |
 | `extract_ttl` | int (s) | `3600` | TTL per cached URL and format (namespace `extract`). |
-| `negative_ttl` | int (s) | `60` | TTL for a failed URL (namespace `extract:negative`), so a dead link is not re-fetched on every call. |
+| `negative_ttl` | int (s) | `60` | TTL for a transient failed URL (namespace `extract:negative`), so a dead link is not re-fetched on every call. |
+| `negative_ttl_hard` | int (s) | `300` | TTL for hard failures (`401`, `402`, `403`, `404`, `policy_blocked`). |
 | `domain_memory_ttl` | int (s) | `86400` | How long `domain_memory` remembers the block class and the stage that worked for a domain. |
 | `circuit_failures` | int | `3` | Consecutive failures that open a backend circuit. |
-| `circuit_open_seconds` | int (s) | `900` | Open duration after `circuit_failures` consecutive failures. |
+| `circuit_open_seconds` | int (s) | `300` | Open duration after `circuit_failures` consecutive failures. |
 | `circuit_quota_seconds` | int (s) | `3600` | Open duration after one quota or credit error. A quota failure sets both `quota_exhausted_until` and `circuit_open_until`. |
 | `cache_max_mb` | int (MB) | `200` | Size cap for `sluice.db`. `cache_put()` calls `maybe_evict()` after every write. |
+| `usage_retention_days` | int (days) | `30` | Days of per-call usage history kept in SQLite before pruning. |
 
 A success resets the failure count and both breakers. A circuit is per backend id,
 persisted, and survives a restart.
@@ -165,6 +197,7 @@ same names are read from `os.environ`.
 | `TAVILY_API_KEY` | Tavily | yes, public endpoint |
 | `KEENABLE_API_KEY` | Keenable | yes, public endpoint |
 | `BRAVE_API_KEY` | Brave Search | no; Brave needs a key. `BRAVE_SEARCH_API_KEY` is a different key and is not accepted |
+| `GEMINI_API_KEY` | Google Gemini | no; used for Google Search grounding (`gemini-3.5-flash-lite`), Gemini Decision Model (`gemini-decision-1`), and Gemini re-ranking |
 | `PERPLEXITY_API_KEY` | Perplexity | no |
 | `XAI_API_KEY` | xAI | no |
 | `DEEPSEEK_API_KEY` | DeepSeek | no |
@@ -225,7 +258,7 @@ above).
 Three routes, all writing the same `plugins.entries.sluice-search.settings` map:
 
 1. Settings ▸ Plugins in Hermes, which renders `plugin.yaml`'s `config_schema`.
-2. The Desktop pane's settings page, which posts to `/api/plugins/sluice-search-search/settings`. The route
+2. The Desktop pane's settings page, which posts to `/api/plugins/sluice-search/settings`. The route
    writes each key through `PluginContext.set_config()`, the documented plugin API, which is
    the same writer Settings ▸ Plugins uses, so the CLI, the pane and the plugin cannot
    disagree on where a setting lives. It refuses unknown keys, every secret, and a value

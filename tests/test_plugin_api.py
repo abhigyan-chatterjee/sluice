@@ -57,21 +57,26 @@ def env(tmp_path, monkeypatch):
 # ── status ─────────────────────────────────────────────────────────────────────
 
 
-def test_status_lists_twelve_backends_with_health_and_plans(env):
+def test_status_lists_thirteen_backends_with_health_and_plans(env):
     payload = api.status_payload(settings=env["settings"], state=env["store"], detection=_detection())
     assert payload["ok"] is True
     assert payload["plugin"] == "sluice"
-    assert len(payload["backends"]) == 12
+    assert len(payload["backends"]) == 13
     ids = [item["id"] for item in payload["backends"]]
     assert ids[0] == "searxng" and ids[-1] == "xai"
+    assert "gemini" in ids
     by_id = {item["id"]: item for item in payload["backends"]}
     assert by_id["ddgs"]["mode"] == "keyless"
     assert by_id["ddgs"]["key_present"] is False
     assert by_id["brave"]["health"] == "unconfigured"
     assert by_id["brave"]["key_env"] == "BRAVE_API_KEY"
     assert by_id["exa"]["plan"] == "free"
+    assert by_id["gemini"]["plan"] == "paid"
     assert by_id["deepseek"]["plan"] == "paid"
-    assert payload["totals"]["backends"] == 12
+    assert len(by_id["exa"]["slots"]) == 2
+    assert payload["routing"]["mode"] == "auto"
+    assert payload["routing"]["effective"]
+    assert payload["totals"]["backends"] == 13
     # No secret value leaks: only the env var name and a boolean.
     text = str(payload)
     for env_name in SECRET_ENVS:
@@ -96,6 +101,7 @@ def test_status_reports_ok_after_a_success(env):
     payload = api.status_payload(settings=settings, state=env["store"], detection=_detection())
     brave = next(item for item in payload["backends"] if item["id"] == "brave")
     assert brave["health"] == "ok"
+    assert brave["last_error"] is None
     assert brave["latency_p50_ms"] == 42.0
     assert brave["calls"] == 2 and brave["failures"] == 1
 
@@ -160,6 +166,62 @@ def test_probe_all_covers_only_configured_backends(env, monkeypatch):
     api.probe_payload(None, settings=env["settings"], state=env["store"])
     assert "ddgs" in probed
     assert "brave" not in probed
+
+
+def test_probe_all_probes_both_dual_slots_and_updates_effective_routing_health(env, monkeypatch):
+    from sluice.backends import Backend, BackendSlot, BackendSpec
+
+    seen_modes: list[str | None] = []
+
+    class DualExa(Backend):
+        spec = BackendSpec(
+            id="exa", label="Exa", tiers=("keyless", "free", "paid"),
+            search=True, extract=False, secret_env="EXA_API_KEY",
+        )
+        capabilities = ("search",)
+
+        def slots(self, plan="paid"):
+            return [
+                BackendSlot("exa:keyless", "exa", "keyless", "keyless", True),
+                BackendSlot("exa:keyed", "exa", "keyed", "paid", True),
+            ]
+
+        def search(self, query, limit=5, *, mode=None, **kwargs):
+            seen_modes.append(mode)
+            if mode == "keyless":
+                return {"ok": False, "error": "rate limited"}
+            return {"ok": True, "results": [{"url": "https://exa.ai/1", "title": "Exa"}]}
+
+    settings = _settings(EXA_API_KEY="k", keyless_enabled=True)
+    monkeypatch.setattr(api, "configured_backends", lambda s, capability=None: ["exa"])
+    monkeypatch.setattr(api, "make_backend", lambda vendor, s: DualExa(s))
+
+    res = api.probe_payload(None, settings=settings, state=env["store"])
+    assert res["probed"] == 2
+    assert set(seen_modes) == {"keyless", "keyed"}
+
+    status = api.status_payload(settings=settings, state=env["store"], detection=_detection())
+    eff = {row["slot_id"]: row for row in status["routing"]["effective"]}
+    assert eff["exa:keyless"]["health"] == "error"
+    assert eff["exa:keyless"]["calls"] == 1
+    assert eff["exa:keyed"]["health"] == "ok"
+    assert eff["exa:keyed"]["calls"] == 1
+
+
+def test_disabled_keyless_quota_error_does_not_bleed_onto_enabled_keyed_slot(env):
+    settings = _settings(FIRECRAWL_API_KEY="fc-key", disabled_providers="firecrawl:keyless")
+    env["store"].record_failure("firecrawl:keyless", error="Firecrawl quota exhausted", quota=True)
+    env["store"].record_failure("firecrawl", error="stale bare error", quota=True)
+    env["store"].record_success("firecrawl:keyed", latency_ms=150.0)
+
+    status = api.status_payload(settings=settings, state=env["store"], detection=_detection())
+    fc = next(b for b in status["backends"] if b["id"] == "firecrawl")
+    assert fc["health"] == "ok"
+    assert fc["last_error"] is None
+    eff = {row["slot_id"]: row for row in status["routing"]["effective"]}
+    assert "firecrawl:keyless" not in eff
+    assert eff["firecrawl:keyed"]["health"] == "ok"
+    assert eff["firecrawl:keyed"]["circuit_reason"] == ""
 
 
 # ── test ───────────────────────────────────────────────────────────────────────
@@ -276,6 +338,19 @@ def test_install_stop_camofox(env, monkeypatch):
     monkeypatch.setattr(api, "stop_camofox", lambda: {"stopped": True, "runtime": "/usr/bin/podman"})
     result = api.install_payload("camofox", action="stop", settings=env["settings"], state=env["store"])
     assert result["ok"] is True and result["stopped"] is True
+
+
+def test_install_start_camofox_and_status_jobs(env, monkeypatch):
+    monkeypatch.setattr(api, "start_camofox", lambda s: {"ok": True, "pid": 999, "state": "starting"})
+    res = api.install_payload("camofox", action="start", settings=env["settings"], state=env["store"])
+    assert res["ok"] is True and res["action"] == "start" and res["pid"] == 999
+
+    bad = api.install_payload("playwright", action="start", settings=env["settings"], state=env["store"])
+    assert bad["ok"] is False
+
+    job_id = env["store"].create_job("install", "playwright", command="x")
+    status = api.status_payload(settings=env["settings"], state=env["store"], detection={"details": {}})
+    assert any(j["id"] == job_id for j in status["jobs"])
 
 
 def test_install_stop_rejects_other_targets(env):
@@ -469,6 +544,34 @@ def test_router_mounts_every_route(env):
     assert client.get("/api/plugins/sluice-search-search/settings").json()["ok"] is True
     assert client.post("/api/plugins/sluice-search-search/cache/clear").json()["ok"] is True
     assert client.post("/api/plugins/sluice-search-search/setup", json={}).json()["applied"] is False
+    assert client.post("/api/plugins/sluice-search-search/keys", json={"env": "PATH", "value": "bad"}).json()["ok"] is False
+
+
+def test_save_key_payload_allowlists_envs_and_never_echoes_secret(env):
+    written: list[tuple[str, str]] = []
+    removed: list[str] = []
+
+    res = api.save_key_payload(
+        "GEMINI_API_KEY",
+        "super-secret-value",
+        env_writer=lambda k, v: written.append((k, v)),
+        env_remover=lambda k: removed.append(k),
+    )
+    assert res == {"ok": True, "env": "GEMINI_API_KEY", "present": True}
+    assert "super-secret-value" not in str(res)
+    assert written == [("GEMINI_API_KEY", "super-secret-value")]
+
+    del_res = api.save_key_payload(
+        "GEMINI_API_KEY",
+        action="delete",
+        env_writer=lambda k, v: written.append((k, v)),
+        env_remover=lambda k: removed.append(k),
+    )
+    assert del_res == {"ok": True, "env": "GEMINI_API_KEY", "present": False}
+    assert removed == ["GEMINI_API_KEY"]
+
+    bad_res = api.save_key_payload("AWS_SECRET_ACCESS_KEY", "nope")
+    assert bad_res["ok"] is False
 
 
 def test_router_folds_a_handler_exception_into_json(env):
@@ -650,3 +753,102 @@ def test_the_schema_labels_match_the_manifest_exactly():
     for key, entry in payload["schema"].items():
         assert entry["label"] == manifest[key]["label"], key
         assert entry["description"] == manifest[key]["description"], key
+
+
+def test_save_settings_validates_loopback_cdp_url_and_detects_cdp(env):
+    bad = api.save_settings_payload(
+        {"cdp_url": "http://10.0.0.5:9222"},
+        writer=lambda values: list(values),
+    )
+    assert bad["ok"] is False
+    assert "loopback" in bad["error"]
+
+    good = api.save_settings_payload(
+        {"cdp_url": "http://127.0.0.1:9222/"},
+        writer=lambda values: list(values),
+    )
+    assert good["ok"] is True
+
+    from sluice.manage import detect
+
+    det = detect(
+        settings={**env["settings"], "cdp_url": "http://127.0.0.1:9222"},
+        http_get=lambda url, timeout: {"Browser": "Chrome/130"} if url.endswith("/json/version") else None,
+        which=lambda _name: None,
+    )
+    assert det.cdp_server is True
+    assert det.details["cdp_url"] == "http://127.0.0.1:9222"
+
+
+def test_cdp_tabs_lend_and_handoff_api_and_routes(env):
+    settings = {**env["settings"], "cdp_url": "http://127.0.0.1:9222"}
+
+    def fake_get(url, timeout):
+        if url.endswith("/json/version"):
+            return {"Browser": "Brave/130.0"}
+        if url.endswith("/json/list"):
+            return [
+                {"id": "t1", "type": "page", "title": "GitHub", "url": "https://github.com/org/repo"},
+                {"id": "t2", "type": "page", "title": "Settings", "url": "chrome://settings"},
+                {"id": "t3", "type": "background_page", "title": "Ext", "url": "https://ignored.example"},
+            ]
+        return None
+
+    lend = api.lend_tab_payload("t1", "https://github.com/org/repo", "GitHub", settings=settings, state=env["store"])
+    assert lend["ok"] is True and len(lend["lent_tabs"]) == 1
+
+    tabs = api.cdp_tabs_payload(settings=settings, state=env["store"], http_get=fake_get)
+    assert tabs["connected"] is True
+    assert tabs["browser"] == "Brave/130.0"
+    assert len(tabs["tabs"]) == 1
+    assert tabs["tabs"][0]["id"] == "t1" and tabs["tabs"][0]["lent"] is True
+
+    unlend = api.lend_tab_payload("t1", action="unlend", settings=settings, state=env["store"])
+    assert unlend["ok"] is True and unlend["lent_tabs"] == []
+
+    h = env["store"].create_handoff("https://app.example.com", "app.example.com", "auth_required", "HTTP 401")
+    res = api.resolve_handoff_payload(h["id"], action="continue", settings=settings, state=env["store"])
+    assert res["ok"] is True and res["handoff"]["status"] == "resolved"
+    assert res["pending"] == []
+
+    fastapi = pytest.importorskip("fastapi")
+    client_mod = pytest.importorskip("fastapi.testclient")
+    from dashboard import plugin_api
+
+    app = fastapi.FastAPI()
+    app.include_router(plugin_api.router, prefix="/api/plugins/sluice-search")
+    client = client_mod.TestClient(app)
+    assert client.get("/api/plugins/sluice-search/cdp/tabs").status_code == 200
+    assert client.post("/api/plugins/sluice-search/cdp/tabs/lend", json={"target_id": "t1", "url": "https://example.com"}).json()["ok"] is True
+    assert client.post("/api/plugins/sluice-search/handoffs/missing/resolve", json={"action": "continue"}).json()["status"] == 404
+
+
+def test_ranking_settings_validation_and_decision_score_in_status(env):
+    assert api.save_settings_payload({"reranker_mode": "bogus"}, writer=lambda v: list(v))["ok"] is False
+    assert api.save_settings_payload({"search_fanout": 5}, writer=lambda v: list(v))["ok"] is False
+    assert api.save_settings_payload({"reranker_ollama_url": "http://10.0.0.2:11434"}, writer=lambda v: list(v))["ok"] is False
+    assert api.save_settings_payload(
+        {"reranker_mode": "local", "search_fanout": 2, "reranker_ollama_url": "http://127.0.0.1:11434"},
+        writer=lambda v: list(v),
+    )["ok"] is True
+
+    status = api.status_payload(settings=env["settings"], state=env["store"], detection=_detection())
+    assert all("decision_score" in row for row in status["routing"]["effective"])
+
+
+def test_decision_and_llamacpp_settings_validation_and_route(env):
+    assert api.save_settings_payload({"decision_model_provider": "bogus"}, writer=lambda v: list(v))["ok"] is False
+    assert api.save_settings_payload({"decision_local_url": "http://10.0.0.5:9931"}, writer=lambda v: list(v))["ok"] is False
+    assert api.save_settings_payload({"reranker_llamacpp_url": "http://10.0.0.5:9932"}, writer=lambda v: list(v))["ok"] is False
+    assert api.save_settings_payload(
+        {
+            "decision_model_provider": "llamacpp",
+            "decision_local_url": "http://127.0.0.1:9931",
+            "reranker_mode": "llamacpp",
+            "reranker_llamacpp_url": "http://127.0.0.1:9932",
+        },
+        writer=lambda v: list(v),
+    )["ok"] is True
+
+    bad_kind = api.llamacpp_action_payload("invalid", action="start", settings=env["settings"])
+    assert bad_kind["ok"] is False

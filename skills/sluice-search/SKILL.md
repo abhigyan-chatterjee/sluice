@@ -1,13 +1,13 @@
 ---
 name: sluice-search
 description: Use when a web fetch is blocked or a search returns nothing useful.
-version: 1.0.0
+version: 1.1.0
 ---
 
 # Sluice: reading a block, and when the ladder climbs
 
 Sluice is Hermes' web layer when it is the configured provider: one `web_search` and
-`web_extract` surface over twelve backends, free first. Two things are worth knowing when
+`web_extract` surface over thirteen backends, free first. Two things are worth knowing when
 a page comes back empty or a search fails: **which backend answered** and **which rung of
 the fetch ladder was tried**.
 
@@ -36,13 +36,17 @@ in a shell: Sluice never writes a credential.
 
 ## The fetch ladder
 
-Extraction is local only; no paid extract API is called by the router.
+By default extraction is local only; opt-in `vendor_extract_fallback` (off by default) can
+fall back to enabled provider extract APIs only on `js_required` or `error` (never on policy,
+auth, paywall, forbidden, rate-limit, or challenge stops). When `repo_fast_path` is on
+(default), public GitHub repository URLs resolve cleanly via `api.github.com` (`repo_api`),
+and Stage 1 HTTP negotiates `Accept: text/markdown` before falling back to HTML extraction.
 
 | Stage | What it is | Climb trigger |
 |---|---|---|
 | 0 | Policy: `robots.txt` (24 h cache), `X-Robots-Tag`, `Content-Signal` | a disallow stops here, with `blocked_by_policy` |
-| 1 | Honest HTTP: `httpx` with `User-Agent: Sluice/1.0`, trafilatura | empty or near-empty text, or a block class |
-| 2 | Real Chromium through Playwright (`--headless=new`, AutomationControlled disabled, host locale/timezone, cookies carried) | still a block class, or `js_required` |
+| 1 | Honest HTTP: `httpx` with `User-Agent: Sluice/1.0`, `Accept: text/markdown`, trafilatura | empty or near-empty text, or a block class |
+| 2 | Real Chromium through Playwright (`--headless=new`, AutomationControlled disabled, host locale/timezone, cookies carried, or optional loopback `cdp_url`) | still a block class, or `js_required` |
 | 3 | Camofox REST server, when health is up | Chromium was challenged too |
 | 4 | Stop | 401/402/403, or nothing left to try |
 
@@ -73,8 +77,8 @@ and in `hermes sluice-search status`.
 
 ## Cache and circuits
 
-- Search: 900 s general, 300 s news. Extract: 3600 s. Failed URL: negative 60 s.
-- Three consecutive failures open a backend for 15 min; one quota/credit error opens it for
+- Search: 1800 s general, 300 s news. Extract: 3600 s. Failed URL: negative 60 s transient, 300 s hard.
+- Three consecutive failures open a backend for 5 min; one quota/credit error opens it for
   60 min. A success resets both.
 - `hermes sluice-search status` prints circuit, quota, p50/EMA, calls, spend and cache size.
 - `hermes sluice-search cache clear` clears both the Sluice SQLite cache and Hermes' outer
@@ -85,6 +89,8 @@ and in `hermes sluice-search status`.
 ```sh
 hermes sluice-search doctor                      # inventory, free/paid, what is missing
 hermes sluice-search status                      # circuit, quota, latency, cache, block memory
+hermes sluice-search handoffs                    # list or --continue / --dismiss WAIT handoffs
+hermes sluice-search llamacpp status             # check local llama.cpp reranker/decision servers
 hermes sluice-search test --backend ddgs "query" # one backend, one query, latency
 hermes sluice-search setup --apply               # route web_search/web_extract through Sluice
 hermes sluice-search cache clear

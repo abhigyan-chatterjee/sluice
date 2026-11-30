@@ -50,9 +50,9 @@ class FirecrawlBackend(Backend):
     def base_url(self) -> str:
         return str(self.settings.get("FIRECRAWL_API_URL") or FIRECRAWL_API_URL).rstrip("/")
 
-    def _headers(self) -> dict[str, str]:
+    def _headers(self, *, mode: str | None = None) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
-        if self.key:
+        if mode != "keyless" and self.key:
             headers["Authorization"] = f"Bearer {self.key}"
         return headers
 
@@ -62,15 +62,20 @@ class FirecrawlBackend(Backend):
         limit: int = 5,
         *,
         freshness: str | None = None,
+        mode: str | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
+        if mode == "keyed" and not self.key:
+            from ._http import missing_key_message
+
+            return failure(missing_key_message("FIRECRAWL_API_KEY", "firecrawl"), kind="config")
         safe_limit = max(1, min(int(limit), 20))
         effective = call_timeout(kwargs, DEFAULT_SEARCH_TIMEOUT)
         data, error = request_json(
             "POST",
             f"{self.base_url}/v2/search",
             vendor="firecrawl",
-            headers=self._headers(),
+            headers=self._headers(mode=mode),
             json_body={"query": query, "limit": safe_limit},
             timeout=effective,
         )
@@ -87,18 +92,29 @@ class FirecrawlBackend(Backend):
             )
             for index, hit in enumerate(hits[:safe_limit])
         ]
+        used_mode = "keyless" if mode == "keyless" or not self.key else "keyed"
         return {"ok": True, "results": rows, "items": [], "error": None, "quota": False,
                 "out_of_credit": False, "retry_after": None, "status": 200, "kind": "ok",
-                "mode": "keyed" if self.key else "keyless"}
+                "mode": used_mode}
 
-    def extract(self, urls: Sequence[str], **kwargs: Any) -> list[dict[str, Any]]:
+    def extract(
+        self, urls: Sequence[str], *, mode: str | None = None, **kwargs: Any
+    ) -> list[dict[str, Any]]:
+        targets = [str(item) for item in urls]
+        if mode == "keyed" and not self.key:
+            from ._http import missing_key_message
+
+            return [
+                extract_error(url, missing_key_message("FIRECRAWL_API_KEY", "firecrawl"))
+                for url in targets
+            ]
         items: list[dict[str, Any]] = []
-        for url in [str(item) for item in urls]:
+        for url in targets:
             data, error = request_json(
                 "POST",
                 f"{self.base_url}/v2/scrape",
                 vendor="firecrawl",
-                headers=self._headers(),
+                headers=self._headers(mode=mode),
                 json_body={"url": url, "formats": ["markdown"]},
                 timeout=DEFAULT_FETCH_TIMEOUT,
             )
