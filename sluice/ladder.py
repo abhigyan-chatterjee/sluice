@@ -827,20 +827,17 @@ def chromium_stage(
                     outcome.elapsed_ms = round((time.monotonic() - started) * 1000, 1)
                     return outcome
 
-                if attached_cdp and existing_contexts:
-                    context = existing_contexts[0]
-                    owns_context = False
-                else:
-                    context = browser.new_context(
-                        locale=browser_locale,
-                        timezone_id=zone,
-                        viewport={"width": 1440, "height": 900},
-                    )
-                    if cookies:
-                        try:
-                            context.add_cookies([dict(cookie) for cookie in cookies])
-                        except Exception:  # noqa: BLE001 - a bad cookie must not kill the rung
-                            pass
+                # Only explicitly lent tabs may use the attached profile.
+                context = browser.new_context(
+                    locale=browser_locale,
+                    timezone_id=zone,
+                    viewport={"width": 1440, "height": 900},
+                )
+                if cookies and not attached_cdp:
+                    try:
+                        context.add_cookies([dict(cookie) for cookie in cookies])
+                    except Exception:  # noqa: BLE001 - a bad cookie must not kill the rung
+                        pass
                 nav_blocked: dict[str, str | None] = {"target": None, "reason": None}
                 seen_navigation = {"done": False}
 

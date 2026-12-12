@@ -15,7 +15,6 @@ Rules that hold for every function here:
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-import os
 import threading
 import time
 from pathlib import Path
@@ -895,6 +894,9 @@ def save_key_payload(
     cleaned = str(value or "").strip()
     removing = act == "delete" or not cleaned
 
+    if removing and name in {"OPENAI_API_KEY", "GEMINI_API_KEY", "XAI_API_KEY", "DEEPSEEK_API_KEY"}:
+        return {"ok": False, "error": "Remove shared model keys through Hermes settings."}
+
     if removing:
         if env_remover is not None:
             env_remover(name)
@@ -904,7 +906,7 @@ def save_key_payload(
 
                 remove_env_value(name)
             except ImportError:
-                os.environ.pop(name, None)
+                return {"ok": False, "error": "Hermes settings service unavailable."}
         return {"ok": True, "env": name, "present": False}
 
     if env_writer is not None:
@@ -915,7 +917,7 @@ def save_key_payload(
 
             save_env_value(name, cleaned)
         except ImportError:
-            os.environ[name] = cleaned
+            return {"ok": False, "error": "Hermes settings service unavailable."}
     try:
         registry = specs()
         for vendor, spec in registry.items():

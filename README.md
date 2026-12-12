@@ -297,8 +297,8 @@ Local processes and binary use:
   run it as a detached loopback process. The first start downloads Camoufox (the vendor calls it
   "hundreds of MB"). With a container runtime, Stop runs `podman|docker stop sluice-camofox`.
 - **llama.cpp** (`llama-server`): `hermes sluice-search install llamacpp` reuses Hermes'
-  built-in `llama.cpp` or a system `llama-server` on `PATH` when present, or downloads prebuilt
-  binaries into the plugin data directory (`python -m sluice.llamacpp_install`). Explicit
+  built-in `llama.cpp` or a system `llama-server` on `PATH` when present, or downloads SHA-256 verified
+  prebuilt binaries from llama.cpp `b13171` into the plugin data directory (`python -m sluice.llamacpp_install`). Explicit
   **Start Reranker** / **Start Decision** (or `hermes sluice-search llamacpp start`) runs
   `llama-server` bound strictly to `127.0.0.1` and fetches the configured GGUF model from
   `huggingface.co` on first start.

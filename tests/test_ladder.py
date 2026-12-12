@@ -840,8 +840,12 @@ def test_chromium_stage_cdp_attach_keeps_user_browser_open_and_falls_back(monkey
 
     class _CdpBrowser:
         def __init__(self) -> None:
-            self.contexts = [_CdpContext()]
             self.closed = False
+            self.contexts = [_CdpContext()]
+
+        def new_context(self, **kwargs):
+            self.contexts.append(_CdpContext())
+            return self.contexts[-1]
 
         def close(self):
             self.closed = True
@@ -862,8 +866,10 @@ def test_chromium_stage_cdp_attach_keeps_user_browser_open_and_falls_back(monkey
     assert "via cdp" in outcome.signals
     assert cdp_browser.closed is False
     assert cdp_browser.contexts[0].closed is False
-    assert cdp_browser.contexts[0].pages[0].closed is True
-    assert cdp_browser.contexts[0].pages[0].routes == ["**/*"]
+    assert cdp_browser.contexts[0].pages == []
+    assert cdp_browser.contexts[1].closed is True
+    assert cdp_browser.contexts[1].pages[0].closed is True
+    assert cdp_browser.contexts[1].pages[0].routes == ["**/*"]
 
     # When CDP fails to connect, fall back cleanly to local Chromium launch.
     monkeypatch.setattr("sluice.ladder.playwright_chromium_build", lambda: "/home/x/.cache/ms-playwright/chromium-1")

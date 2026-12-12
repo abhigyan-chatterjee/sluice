@@ -561,14 +561,19 @@ def test_save_key_payload_allowlists_envs_and_never_echoes_secret(env):
     assert "super-secret-value" not in str(res)
     assert written == [("GEMINI_API_KEY", "super-secret-value")]
 
+    for name in ("GEMINI_API_KEY", "OPENAI_API_KEY", "XAI_API_KEY", "DEEPSEEK_API_KEY"):
+        for action in ("delete", "set"):
+            assert not api.save_key_payload(name, " ", action=action, env_remover=removed.append)["ok"]
+    assert not removed
+
     del_res = api.save_key_payload(
-        "GEMINI_API_KEY",
+        "JINA_API_KEY",
         action="delete",
         env_writer=lambda k, v: written.append((k, v)),
         env_remover=lambda k: removed.append(k),
     )
-    assert del_res == {"ok": True, "env": "GEMINI_API_KEY", "present": False}
-    assert removed == ["GEMINI_API_KEY"]
+    assert del_res == {"ok": True, "env": "JINA_API_KEY", "present": False}
+    assert removed == ["JINA_API_KEY"]
 
     bad_res = api.save_key_payload("AWS_SECRET_ACCESS_KEY", "nope")
     assert bad_res["ok"] is False

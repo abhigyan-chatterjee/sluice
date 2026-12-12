@@ -6,7 +6,7 @@ is available and the user explicitly runs ``install llamacpp``.
 
 from __future__ import annotations
 
-import os
+import hashlib
 import platform
 import shutil
 import stat
@@ -14,66 +14,49 @@ import sys
 import tarfile
 import zipfile
 from pathlib import Path
-from typing import Any
+from tempfile import TemporaryFile
 
 import httpx
 
 from .config import plugin_data_dir
 
-RELEASES_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest"
-
-
-def _asset_matchers() -> tuple[str, ...]:
-    system = platform.system().lower()
-    machine = platform.machine().lower()
-    is_arm = machine in ("arm64", "aarch64")
-    if system == "linux":
-        return ("bin-ubuntu-x64", "ubuntu-x64") if not is_arm else ("bin-ubuntu-arm64", "ubuntu-arm64")
-    if system == "darwin":
-        return ("bin-macos-arm64", "macos-arm64") if is_arm else ("bin-macos-x64", "macos-x64")
-    if system == "windows":
-        return ("bin-win-cpu-x64", "win-cpu-x64")
-    return ()
-
-
-def _pick_asset(assets: list[dict[str, Any]]) -> dict[str, Any] | None:
-    for needle in _asset_matchers():
-        for asset in assets:
-            name = str(asset.get("name") or "").lower()
-            if needle in name and (name.endswith(".tar.gz") or name.endswith(".tgz") or name.endswith(".zip")):
-                return asset
-    return None
+RELEASE = "b13171"
+# SHA-256 digests published with the ggml-org/llama.cpp release assets.
+ARCHIVES = {
+    ("Darwin", "arm64"): ("macos-arm64.tar.gz", "2aabc6be47f7287c30c734c6af2118a765b8e1db17bde84af3a34c134561d84b"),
+    ("Darwin", "x64"): ("macos-x64.tar.gz", "bae9cd399cb4d676a85c736edbc7c0ef4e186a5be615efd0b8d17bdaaff04b86"),
+    ("Linux", "arm64"): ("ubuntu-arm64.tar.gz", "3e4742f96a224d3e28f5eddb9e35dbe69927e63f9abde50fd42231038c4e237d"),
+    ("Linux", "x64"): ("ubuntu-x64.tar.gz", "9dfd06783e12d2d03db426fa77497f380acea847b8b3ce1c24b9d6b11b401e9b"),
+    ("Windows", "x64"): ("win-cpu-x64.zip", "5d91f747a77f5418ba825ec7f6b7a51c31fdbada720a51ad6ba3c3982525fbef"),
+}
 
 
 def install_llamacpp(target_dir: Path | None = None) -> Path:
+    system, machine = platform.system(), platform.machine().lower()
+    arch = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64"}.get(machine, machine)
+    asset = ARCHIVES.get((system, arch))
+    if asset is None:
+        raise RuntimeError(f"no pinned llama.cpp archive for {system} {machine}")
+    suffix, expected = asset
+    url = f"https://github.com/ggml-org/llama.cpp/releases/download/{RELEASE}/llama-{RELEASE}-bin-{suffix}"
     dest = (target_dir or Path(plugin_data_dir()) / "llamacpp").resolve()
-    dest.mkdir(parents=True, exist_ok=True)
-    headers = {"User-Agent": "Sluice/1.0", "Accept": "application/vnd.github+json"}
-    with httpx.Client(timeout=30.0, follow_redirects=True) as client:
-        release = client.get(RELEASES_API, headers=headers)
-        release.raise_for_status()
-        assets = (release.json() or {}).get("assets") or []
-        asset = _pick_asset(assets)
-        if asset is None:
-            raise RuntimeError(
-                f"no prebuilt llama.cpp archive found for {platform.system()} {platform.machine()}"
-            )
-        archive_path = dest / str(asset["name"])
-        with client.stream("GET", str(asset["browser_download_url"]), headers=headers, timeout=300.0) as resp:
-            resp.raise_for_status()
-            with archive_path.open("wb") as fh:
-                for chunk in resp.iter_bytes(chunk_size=65536):
-                    fh.write(chunk)
-
-    try:
-        if archive_path.name.endswith(".zip"):
-            with zipfile.ZipFile(archive_path) as zf:
+    digest = hashlib.sha256()
+    with TemporaryFile() as archive:
+        with httpx.stream("GET", url, timeout=300.0, follow_redirects=True) as response:
+            response.raise_for_status()
+            for chunk in response.iter_bytes(chunk_size=65536):
+                digest.update(chunk)
+                archive.write(chunk)
+        if digest.hexdigest() != expected:
+            raise RuntimeError(f"llama.cpp {RELEASE} {suffix} SHA-256 mismatch")
+        archive.seek(0)
+        dest.mkdir(parents=True, exist_ok=True)
+        if suffix.endswith(".zip"):
+            with zipfile.ZipFile(archive) as zf:
                 zf.extractall(dest)
         else:
-            with tarfile.open(archive_path, "r:gz") as tf:
+            with tarfile.open(fileobj=archive, mode="r:gz") as tf:
                 tf.extractall(dest, filter="data")
-    finally:
-        archive_path.unlink(missing_ok=True)
 
     # Flatten nested build/bin folder if the archive unpacked one level deep.
     server_bin = next(dest.rglob("llama-server*"), None)

@@ -94,7 +94,7 @@ def new_client(
     base_headers = {"User-Agent": USER_AGENT, "Accept-Encoding": "gzip"}
     if headers:
         base_headers.update(headers)
-    return httpx.Client(timeout=timeout, follow_redirects=True, headers=base_headers)
+    return httpx.Client(timeout=timeout, follow_redirects=False, headers=base_headers)
 
 
 def missing_key_message(env: str, vendor: str, *, note: str = "") -> str:
