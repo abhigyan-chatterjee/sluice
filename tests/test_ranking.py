@@ -701,10 +701,22 @@ def test_all_decision_providers_and_custom_endpoint():
         "exa": 0.72, "brave": 0.28
     }
 
-    # Custom URL normalization rejects credentials/queries/non-http schemes.
+    # Custom URL normalization requires https:// for remote hosts, restricts plaintext http://
+    # to loopback/private LAN IPs, and rejects metadata/link-local/unspecified/credentials/queries.
     assert normalize_decision_url("https://gateway.example.com/v1/systemone")[1] == ""
+    assert normalize_decision_url("http://127.0.0.1:9931")[1] == ""
+    assert normalize_decision_url("http://localhost:8080/v1/systemone")[1] == ""
+    assert normalize_decision_url("http://[::1]:8080/v1/systemone")[1] == ""
+    assert normalize_decision_url("http://192.168.1.50:8080/v1/systemone")[1] == ""
+    assert normalize_decision_url("http://10.0.0.5:8080/v1/systemone")[1] == ""
+    assert normalize_decision_url("http://gateway.example.com/v1/systemone")[1] != ""
+    assert normalize_decision_url("http://169.254.169.254/latest/meta-data")[1] != ""
+    assert normalize_decision_url("https://169.254.169.254/v1/systemone")[1] != ""
+    assert normalize_decision_url("http://metadata.google.internal/v1/systemone")[1] != ""
+    assert normalize_decision_url("https://metadata.google.internal/v1/systemone")[1] != ""
+    assert normalize_decision_url("http://0.0.0.0:8080/v1/systemone")[1] != ""
     assert normalize_decision_url("ftp://bad.example.com")[1] != ""
-    assert normalize_decision_url("https://u:p@bad.example.com")[1] != ""
+    assert normalize_decision_url("https://u:***@bad.example.com")[1] != ""
     assert normalize_decision_url("https://bad.example.com?k=v")[1] != ""
 
     # Fastino uses X-API-Key header; OpenRouter/Nace/SubQ/Liquid/Perplexity/NVIDIA use Bearer.
@@ -751,3 +763,19 @@ def test_all_decision_providers_and_custom_endpoint():
         assert c2 == {"exa": 0.6, "brave": 0.4}
         assert seen[-1][0] == "https://my-gw.example.com/v1/decisions"
         assert isinstance(seen[-1][2]["questions"], list)
+
+    # Custom decision requests disable redirects so Bearer headers never follow bounces.
+    class _NoRedirectClient:
+        def __init__(self):
+            self.kwargs = None
+        def post(self, _url, **kwargs):
+            self.kwargs = kwargs
+            return httpx.Response(302, headers={"location": "http://169.254.169.254/"})
+
+    nrc = _NoRedirectClient()
+    assert decide_provider_probabilities(
+        "test", opts, provider="custom",
+        settings={"decision_model_base_url": "https://my-gw.example.com", "CUSTOM_DECISION_API_KEY": "ck"},
+        client=nrc,
+    ) is None
+    assert nrc.kwargs["follow_redirects"] is False

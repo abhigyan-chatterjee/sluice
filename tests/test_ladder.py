@@ -1309,3 +1309,11 @@ def test_classify_still_flags_thin_js_shell():
 
     html = b"<html><body><noscript>Please enable JavaScript to continue.</noscript><div id='root'></div></body></html>"
     assert ladder.classify(200, {"content-type": "text/html"}, html, "text/html") == "js_required"
+
+
+def test_preferred_chrome_path_without_chrome_on_path(monkeypatch):
+    from sluice import ladder
+
+    monkeypatch.setattr(ladder.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(ladder.Path, "exists", lambda _self: False)
+    assert ladder._preferred_chrome_path() == ""

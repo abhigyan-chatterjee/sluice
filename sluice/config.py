@@ -12,6 +12,7 @@ adapters and the CLI work in a bare virtualenv.
 
 from __future__ import annotations
 
+import ipaddress
 import os
 from pathlib import Path
 from typing import Any, Mapping, MutableMapping
@@ -271,11 +272,36 @@ DEFAULT_DECISION_MODELS: dict[str, str] = {
 }
 
 
+_BLOCKED_DECISION_HOSTS: frozenset[str] = frozenset({
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata",
+    "instance-data",
+})
+
+
+def _is_loopback_or_lan_host(host: str) -> bool:
+    lower = host.lower().rstrip(".")
+    if lower == "localhost" or lower.endswith(".localhost"):
+        return True
+    try:
+        addr = ipaddress.ip_address(lower)
+    except ValueError:
+        return False
+    if addr.is_loopback:
+        return True
+    if addr.is_link_local or addr.is_unspecified or addr.is_multicast:
+        return False
+    return addr.is_private
+
+
 def normalize_decision_url(raw: Any, *, name: str = "decision_model_base_url") -> tuple[str, str]:
     """Validate a user-supplied custom decision model endpoint or base URL.
 
-    Allows ``https://`` endpoints and ``http://`` loopback/LAN endpoints; refuses
-    missing hosts, query strings, fragments, and control characters.
+    Requires ``https://`` for remote hosts; permits plaintext ``http://`` only for
+    loopback (``localhost``, ``127.0.0.0/8``, ``::1``) or RFC 1918 / ULA private LAN
+    IP literals. Always refuses link-local/cloud-metadata/unspecified/multicast
+    addresses, credentials, query strings, fragments, and control characters.
     """
     text = str(raw or "").strip()
     if not text:
@@ -301,6 +327,20 @@ def normalize_decision_url(raw: Any, *, name: str = "decision_model_base_url") -
         return "", f"{name} contains a non-printable ASCII character {bad!r}."
     if parts.query or parts.fragment:
         return "", f"{name} must not contain a query string or fragment."
+    host = parts.hostname.lower().rstrip(".")
+    if host in _BLOCKED_DECISION_HOSTS:
+        return "", f"{name} must not point to cloud metadata host {host!r}."
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        addr = None
+    if addr is not None and (addr.is_link_local or addr.is_unspecified or addr.is_multicast):
+        return "", f"{name} must not point to link-local, unspecified, or multicast address {host!r}."
+    if scheme == "http" and not _is_loopback_or_lan_host(host):
+        return (
+            "",
+            f"{name} must use https:// for non-local hosts (plaintext http:// is restricted to loopback and private LAN IPs; got {host!r}).",
+        )
     return f"{scheme}://{parts.netloc}{parts.path}".rstrip("/"), ""
 
 

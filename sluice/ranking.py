@@ -1821,12 +1821,14 @@ def decide_provider_probabilities(
     owns = client is None
     http = client or new_client(timeout)
     try:
-        resp = http.post(
-            url,
-            headers=headers,
-            json=_decision_choice_body(model, query, criteria, dialect),
-            timeout=timeout,
-        )
+        post_kwargs: dict[str, Any] = {
+            "headers": headers,
+            "json": _decision_choice_body(model, query, criteria, dialect),
+            "timeout": timeout,
+        }
+        if cleaned == "custom":
+            post_kwargs["follow_redirects"] = False
+        resp = http.post(url, **post_kwargs)
         if resp.status_code >= 400:
             return None
         return _extract_choice_probabilities(resp.json(), valid_keys)
@@ -1900,12 +1902,14 @@ def _rerank_decision(
     owns = client is None
     http = client or new_client(timeout)
     try:
-        resp = http.post(
-            url,
-            headers=headers,
-            json=_decision_noul_body(model, input_text, len(rows), dialect),
-            timeout=timeout,
-        )
+        post_kwargs: dict[str, Any] = {
+            "headers": headers,
+            "json": _decision_noul_body(model, input_text, len(rows), dialect),
+            "timeout": timeout,
+        }
+        if provider == "custom":
+            post_kwargs["follow_redirects"] = False
+        resp = http.post(url, **post_kwargs)
 
         if resp.status_code >= 400:
             raise _RerankFailure(f"http_{resp.status_code}")
