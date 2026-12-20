@@ -21,7 +21,7 @@ dependencies = [
 # `fastapi` is a Hermes dependency at runtime, not a package dependency: the dashboard
 # wrapper is only imported when Hermes mounts it. The dev extra installs it so the route
 # tests in tests/test_plugin_api.py run instead of skipping in a clean venv and in CI.
-dev = ["pytest>=8,<10", "fastapi>=0.110"]
+dev = ["pytest>=8,<10", "fastapi>=0.110", "pyyaml>=6"]
 
 [project.scripts]
 sluice-search = "sluice.cli:main"
