@@ -285,9 +285,13 @@ Sluice makes network calls only when you or a Hermes tool ask it to. The destina
 - **Adaptive decision model & result re-ranker**: `adaptive_routing` (default `true`) scores
   providers within each tier by query intent, rolling reliability, latency EMA, and result
   quality; `decision_model_provider` optionally calls a System-1 ML Decision Model
-  (`gemini` `gemini-decision-2`, `openai` `gpt-6-luna` at `api.openai.com` via `OPENAI_API_KEY`,
-  `typesafe` `jev-latest` at `api.typesafe.ai` via `TYPESAFE_API_KEY`, or loopback `llamacpp`
-  `/v1/systemone`) for routing and, in pointwise `noul` form, for `reranker_mode: decision`;
+  (`gemini` `gemini-decision-2`, `openrouter` `typesafe/jev-latest` covering 20+ AA Decision
+  Index v2.1 models via one key, `fastino` `fastino/GLiDE`, `nace` `drex-max-v2`, `subq`
+  `subq-snap-1.3`, `liquid` `d1.3-ultra`, `perplexity` `pplx-decider-latest`, `nvidia`
+  `nvidia/nemotron-3.5-decision-8b`, `typesafe` `jev-latest`, `openai` `gpt-6-luna`, loopback
+  `llamacpp` `/v1/systemone`, or `custom` via `decision_model_base_url` +
+  `decision_model_format` and optional `CUSTOM_DECISION_API_KEY`) for routing and, in pointwise
+  `noul`/`predicate` form, for `reranker_mode: decision`;
   `search_fanout` (shipped default `1`, up to `3`) enables concurrent multi-provider RRF
   fusion. `reranker_mode` also ships as `local` (default): explicit lexical re-ranking even
   when decision routing is on, while `off` preserves raw order. `gemini_choice` uses Gemini

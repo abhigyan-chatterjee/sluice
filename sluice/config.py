@@ -155,15 +155,153 @@ RERANKER_TIMEOUT_MS_MAX = 10000
 RERANKER_RRF_WEIGHT_MIN = 0
 RERANKER_RRF_WEIGHT_MAX = 100
 
-#: Supported System-1 ML decision model providers.
-DECISION_PROVIDERS: tuple[str, ...] = ("off", "gemini", "openai", "typesafe", "llamacpp")
+#: Supported System-1 ML decision model providers (Artificial Analysis Decision Index v2.1 +
+#: OpenRouter top-usage rankings + custom endpoint escape hatch).
+DECISION_PROVIDERS: tuple[str, ...] = (
+    "off",
+    "gemini",
+    "openrouter",
+    "fastino",
+    "nace",
+    "subq",
+    "liquid",
+    "perplexity",
+    "nvidia",
+    "typesafe",
+    "openai",
+    "llamacpp",
+    "custom",
+)
+
+#: Wire dialects accepted for ``custom`` decision endpoints.
+DECISION_FORMATS: tuple[str, ...] = ("auto", "systemone", "openai")
+
+#: Declarative registry of verified Decision API endpoints, auth headers, and dialects.
+#: ``dialect``: ``"gemini"`` (input + questions map), ``"systemone"`` (state + questions map),
+#: or ``"openai"`` (input + questions list).
+DECISION_SPECS: dict[str, dict[str, str]] = {
+    "gemini": {
+        "url": "https://generativelanguage.googleapis.com/v1beta/decisions",
+        "model": "gemini-decision-2",
+        "env": "GEMINI_API_KEY",
+        "auth": "x-goog-api-key",
+        "dialect": "gemini",
+    },
+    "openrouter": {
+        "url": "https://openrouter.ai/api/v1/decisions",
+        "model": "typesafe/jev-latest",
+        "env": "OPENROUTER_API_KEY",
+        "auth": "bearer",
+        "dialect": "systemone",
+    },
+    "fastino": {
+        "url": "https://api.fastino.ai/v1/systemone",
+        "model": "fastino/GLiDE",
+        "env": "FASTINO_API_KEY",
+        "auth": "x-api-key",
+        "dialect": "systemone",
+    },
+    "nace": {
+        "url": "https://console.nace.ai/v1/systemone",
+        "model": "drex-max-v2",
+        "env": "NACE_API_KEY",
+        "auth": "bearer",
+        "dialect": "systemone",
+    },
+    "subq": {
+        "url": "https://api.subq.ai/v1/systemone",
+        "model": "subq-snap-1.3",
+        "env": "SUBQ_API_KEY",
+        "auth": "bearer",
+        "dialect": "systemone",
+    },
+    "liquid": {
+        "url": "https://api.liquid.ai/decisions/v1/systemone",
+        "model": "d1.3-ultra",
+        "env": "LIQUID_API_KEY",
+        "auth": "bearer",
+        "dialect": "systemone",
+    },
+    "perplexity": {
+        "url": "https://api.perplexity.ai/v1/decisions",
+        "model": "pplx-decider-latest",
+        "env": "PERPLEXITY_API_KEY",
+        "auth": "bearer",
+        "dialect": "systemone",
+    },
+    "nvidia": {
+        "url": "https://integrate.api.nvidia.com/v1/systemone",
+        "model": "nvidia/nemotron-3.5-decision-8b",
+        "env": "NVIDIA_API_KEY",
+        "auth": "bearer",
+        "dialect": "systemone",
+    },
+    "typesafe": {
+        "url": "https://api.typesafe.ai/v1/systemone",
+        "model": "jev-latest",
+        "env": "TYPESAFE_API_KEY",
+        "auth": "bearer",
+        "dialect": "systemone",
+    },
+    "openai": {
+        "url": "https://api.openai.com/v1/decisions",
+        "model": "gpt-6-luna",
+        "env": "OPENAI_API_KEY",
+        "auth": "bearer",
+        "dialect": "openai",
+    },
+    "llamacpp": {
+        "url": "",
+        "model": "LiquidAI/d1-2B-GGUF",
+        "env": "",
+        "auth": "none",
+        "dialect": "systemone",
+    },
+    "custom": {
+        "url": "",
+        "model": "",
+        "env": "CUSTOM_DECISION_API_KEY",
+        "auth": "bearer",
+        "dialect": "systemone",
+    },
+}
 
 DEFAULT_DECISION_MODELS: dict[str, str] = {
-    "gemini": "gemini-decision-2",
-    "openai": "gpt-6-luna",
-    "typesafe": "jev-latest",
-    "llamacpp": "LiquidAI/d1-2B-GGUF",
+    name: spec["model"] for name, spec in DECISION_SPECS.items() if spec["model"]
 }
+
+
+def normalize_decision_url(raw: Any, *, name: str = "decision_model_base_url") -> tuple[str, str]:
+    """Validate a user-supplied custom decision model endpoint or base URL.
+
+    Allows ``https://`` endpoints and ``http://`` loopback/LAN endpoints; refuses
+    missing hosts, query strings, fragments, and control characters.
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return "", ""
+    if len(text) > MAX_SEARXNG_URL_LENGTH:
+        return "", f"{name} is {len(text)} characters long; the limit is {MAX_SEARXNG_URL_LENGTH}."
+    if "://" not in text:
+        return "", f"{name} must include http:// or https:// (got {text!r})."
+    try:
+        parts = urlsplit(text)
+        _ = parts.port
+    except ValueError as exc:
+        return "", f"{name} is not a parseable URL: {text!r} ({exc})"
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https"):
+        return "", f"{name} must use http or https (got {parts.scheme!r})."
+    if not parts.netloc or not parts.hostname:
+        return "", f"{name} has no host: {text!r}."
+    if parts.username is not None or parts.password is not None:
+        return "", f"{name} must not contain credentials."
+    bad = next((ch for ch in f"{parts.netloc}{parts.path}" if ch.isascii() and not ch.isprintable()), "")
+    if bad:
+        return "", f"{name} contains a non-printable ASCII character {bad!r}."
+    if parts.query or parts.fragment:
+        return "", f"{name} must not contain a query string or fragment."
+    return f"{scheme}://{parts.netloc}{parts.path}".rstrip("/"), ""
 
 
 def gemini_choice_model(settings: Mapping[str, Any]) -> str:
@@ -283,6 +421,8 @@ DEFAULTS: dict[str, Any] = {
     "reranker_ollama_url": "http://127.0.0.1:11434",
     "decision_model_provider": "off",
     "decision_model": "",
+    "decision_model_base_url": "",
+    "decision_model_format": "auto",
     "decision_local_url": "http://127.0.0.1:9931",
     "reranker_llamacpp_url": "http://127.0.0.1:9932",
     "reranker_llamacpp_model": "ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF",
@@ -352,6 +492,13 @@ EXTRA_ENVS: tuple[str, ...] = (
     "JINA_API_KEY",
     "OPENAI_API_KEY",
     "TYPESAFE_API_KEY",
+    "OPENROUTER_API_KEY",
+    "FASTINO_API_KEY",
+    "NACE_API_KEY",
+    "SUBQ_API_KEY",
+    "LIQUID_API_KEY",
+    "NVIDIA_API_KEY",
+    "CUSTOM_DECISION_API_KEY",
 )
 
 #: The manifest name, also the plugin id Hermes stores settings under.
@@ -471,6 +618,12 @@ def load_settings(ctx: Any = None) -> dict[str, Any]:
     settings["reranker_ollama_url_error"] = ollama_err
     dprov = str(settings.get("decision_model_provider") or "off").strip().lower()
     settings["decision_model_provider"] = dprov if dprov in DECISION_PROVIDERS else "off"
+    dfmt = str(settings.get("decision_model_format") or "auto").strip().lower()
+    settings["decision_model_format"] = dfmt if dfmt in DECISION_FORMATS else "auto"
+    durl_raw = str(settings.get("decision_model_base_url") or "").strip()
+    durl, durl_err = normalize_decision_url(durl_raw)
+    settings["decision_model_base_url"] = durl
+    settings["decision_model_base_url_error"] = durl_err
     dlocal_raw = str(settings.get("decision_local_url") or "").strip() or DEFAULTS["decision_local_url"]
     dlocal_url, dlocal_err = normalize_loopback_url(
         dlocal_raw, name="decision_local_url", probe_path="/health"

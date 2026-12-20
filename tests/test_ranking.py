@@ -673,3 +673,81 @@ def test_language_mismatch_penalty_demotes_foreign_locale_for_english_query():
     # Queries in non-Latin script or naming the language are left untouched.
     assert _language_mismatch_factor("tar chinese manpage", zh_man) == 1.0
     assert _language_mismatch_factor("日本の首都はどこですか？", {"url": "https://ja.wikipedia.org/wiki/東京", "title": "東京", "description": "日本の首都"}) == 1.0
+
+
+def test_all_decision_providers_and_custom_endpoint():
+    from sluice.config import DECISION_PROVIDERS, DECISION_SPECS, normalize_decision_url
+    from sluice.ranking import _extract_choice_probabilities, decide_provider_probabilities
+
+    for expected in (
+        "gemini", "openrouter", "fastino", "nace", "subq", "liquid",
+        "perplexity", "nvidia", "typesafe", "openai", "llamacpp", "custom",
+    ):
+        assert expected in DECISION_PROVIDERS
+        assert expected in DECISION_SPECS
+
+    # OpenAI list-of-objects probabilities format (previously returned None!).
+    openai_payload = {
+        "answers": [{
+            "name": "provider",
+            "type": "choice",
+            "probabilities": [
+                {"value": "exa", "probability": 0.72},
+                {"value": "brave", "probability": 0.28},
+            ],
+        }]
+    }
+    assert _extract_choice_probabilities(openai_payload, {"exa", "brave"}) == {
+        "exa": 0.72, "brave": 0.28
+    }
+
+    # Custom URL normalization rejects credentials/queries/non-http schemes.
+    assert normalize_decision_url("https://gateway.example.com/v1/systemone")[1] == ""
+    assert normalize_decision_url("ftp://bad.example.com")[1] != ""
+    assert normalize_decision_url("https://u:p@bad.example.com")[1] != ""
+    assert normalize_decision_url("https://bad.example.com?k=v")[1] != ""
+
+    # Fastino uses X-API-Key header; OpenRouter/Nace/SubQ/Liquid/Perplexity/NVIDIA use Bearer.
+    seen = []
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append((str(req.url), dict(req.headers), json.loads(req.content)))
+        if str(req.url).endswith("/decisions") and "openai" in str(req.url):
+            return httpx.Response(200, json=openai_payload)
+        return httpx.Response(200, json={"answers": {"provider": {"probabilities": {"exa": 0.6, "brave": 0.4}}}})
+
+    opts = {"exa": "docs", "brave": "news"}
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        for prov, env, header_key, expected_host in (
+            ("openrouter", "OPENROUTER_API_KEY", "authorization", "openrouter.ai"),
+            ("fastino", "FASTINO_API_KEY", "x-api-key", "api.fastino.ai"),
+            ("nace", "NACE_API_KEY", "authorization", "console.nace.ai"),
+            ("subq", "SUBQ_API_KEY", "authorization", "api.subq.ai"),
+            ("liquid", "LIQUID_API_KEY", "authorization", "api.liquid.ai"),
+            ("perplexity", "PERPLEXITY_API_KEY", "authorization", "api.perplexity.ai"),
+            ("nvidia", "NVIDIA_API_KEY", "authorization", "integrate.api.nvidia.com"),
+            ("openai", "OPENAI_API_KEY", "authorization", "api.openai.com"),
+        ):
+            res = decide_provider_probabilities("test", opts, provider=prov, settings={env: "k"}, client=client)
+            assert res is not None and res["exa"] > res["brave"]
+            assert expected_host in seen[-1][0]
+            assert header_key in {k.lower() for k in seen[-1][1]}
+
+        # Custom endpoint auto-appends /v1/systemone and respects explicit /v1/decisions openai format.
+        c1 = decide_provider_probabilities(
+            "test", opts, provider="custom",
+            settings={"decision_model_base_url": "https://my-gw.example.com", "decision_model": "koa-1", "CUSTOM_DECISION_API_KEY": "ck"},
+            client=client,
+        )
+        assert c1 == {"exa": 0.6, "brave": 0.4}
+        assert seen[-1][0] == "https://my-gw.example.com/v1/systemone"
+        assert seen[-1][2]["model"] == "koa-1"
+        assert "state" in seen[-1][2]
+
+        c2 = decide_provider_probabilities(
+            "test", opts, provider="custom",
+            settings={"decision_model_base_url": "https://my-gw.example.com/v1/decisions", "decision_model_format": "openai"},
+            client=client,
+        )
+        assert c2 == {"exa": 0.6, "brave": 0.4}
+        assert seen[-1][0] == "https://my-gw.example.com/v1/decisions"
+        assert isinstance(seen[-1][2]["questions"], list)

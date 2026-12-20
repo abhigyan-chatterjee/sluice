@@ -901,8 +901,19 @@ def packaged_chromium_path() -> str:
 
 
 def _preferred_chrome_path() -> str:
-    """Return real Google Chrome on PATH if installed (genuine Chrome Client Hints)."""
-    return shutil.which("google-chrome") or ""
+    """Return a system Chrome/Chromium binary if installed (cross-platform)."""
+    for binary in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser"):
+        found = shutil.which(binary)
+        if found:
+            return found
+    for candidate in (
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    ):
+        if Path(candidate).exists():
+            return candidate
+    return ""
 
 
 def _launch_chromium(chromium: Any, args: Sequence[str], executable_path: str | None) -> Any:

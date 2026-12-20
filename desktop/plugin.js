@@ -1774,9 +1774,17 @@ function SettingsPage({ ctx }) {
               options: [
                 { value: 'off', label: 'off (local adaptive scorer only)' },
                 { value: 'gemini', label: 'gemini (gemini-decision-2)' },
+                { value: 'openrouter', label: 'openrouter (20+ models via one key)' },
+                { value: 'fastino', label: 'fastino (GLiDE v1.3)' },
+                { value: 'nace', label: 'nace (Drex Max v2)' },
+                { value: 'subq', label: 'subq (SubQ Snap 1.3)' },
+                { value: 'liquid', label: 'liquid (d1.3-ultra)' },
+                { value: 'perplexity', label: 'perplexity (pplx-decider-latest)' },
+                { value: 'nvidia', label: 'nvidia (nemotron-3.5-decision-8b)' },
+                { value: 'typesafe', label: 'typesafe (jev-latest)' },
                 { value: 'openai', label: 'openai (gpt-6-luna)' },
-                { value: 'typesafe', label: 'typesafe (Jev /v1/systemone)' },
-                { value: 'llamacpp', label: 'llamacpp (local /v1/systemone)' }
+                { value: 'llamacpp', label: 'llamacpp (local /v1/systemone)' },
+                { value: 'custom', label: 'custom (any /v1/systemone or /v1/decisions URL)' }
               ]
             }),
             values.decision_model_provider && values.decision_model_provider !== 'off'
@@ -1784,15 +1792,44 @@ function SettingsPage({ ctx }) {
                   label: meta('decision_model').label,
                   value: values.decision_model || '',
                   placeholder:
-                    values.decision_model_provider === 'gemini'
-                      ? 'gemini-decision-2'
-                      : values.decision_model_provider === 'openai'
-                        ? 'gpt-6-luna'
-                        : values.decision_model_provider === 'typesafe'
-                          ? 'jev-latest'
-                          : 'LiquidAI/d1-2B-GGUF',
+                    ({
+                      gemini: 'gemini-decision-2',
+                      openrouter: 'typesafe/jev-latest',
+                      fastino: 'fastino/GLiDE',
+                      nace: 'drex-max-v2',
+                      subq: 'subq-snap-1.3',
+                      liquid: 'd1.3-ultra',
+                      perplexity: 'pplx-decider-latest',
+                      nvidia: 'nvidia/nemotron-3.5-decision-8b',
+                      typesafe: 'jev-latest',
+                      openai: 'gpt-6-luna',
+                      llamacpp: 'LiquidAI/d1-2B-GGUF',
+                      custom: 'model-id (optional)'
+                    })[values.decision_model_provider] || '',
                   onChange: setValue('decision_model'),
                   hint: meta('decision_model').description
+                })
+              : null,
+            values.decision_model_provider === 'custom'
+              ? jsx(Field, {
+                  label: meta('decision_model_base_url').label,
+                  value: values.decision_model_base_url || '',
+                  placeholder: 'https://api.example.com/v1/systemone',
+                  onChange: setValue('decision_model_base_url'),
+                  hint: meta('decision_model_base_url').description
+                })
+              : null,
+            values.decision_model_provider === 'custom'
+              ? jsx(SelectField, {
+                  label: meta('decision_model_format').label,
+                  value: values.decision_model_format || 'auto',
+                  onChange: setValue('decision_model_format'),
+                  hint: meta('decision_model_format').description,
+                  options: [
+                    { value: 'auto', label: 'auto (detect from URL)' },
+                    { value: 'systemone', label: 'systemone (state + questions map)' },
+                    { value: 'openai', label: 'openai (input + questions list)' }
+                  ]
                 })
               : null,
             values.decision_model_provider === 'llamacpp'

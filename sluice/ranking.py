@@ -1625,20 +1625,167 @@ def _extract_choice_probabilities(
         q = answers.get(question_key)
         if isinstance(q, dict):
             probs = q.get("probabilities")
-    elif isinstance(answers, list) and answers and isinstance(answers[0], dict):
-        probs = answers[0].get("probabilities")
+    elif isinstance(answers, list):
+        match = next(
+            (a for a in answers if isinstance(a, dict) and a.get("name") == question_key),
+            answers[0] if answers and isinstance(answers[0], dict) else None,
+        )
+        if isinstance(match, dict):
+            probs = match.get("probabilities")
     if probs is None and isinstance(payload.get(question_key), dict):
         probs = payload[question_key].get("probabilities")
-    if not isinstance(probs, dict):
-        return None
     out: dict[str, float] = {}
-    for k, v in probs.items():
-        if k in valid_keys:
+    if isinstance(probs, dict):
+        items = probs.items()
+    elif isinstance(probs, list):
+        # OpenAI Decisions returns [{"value": "<choice>", "probability": <float>}, ...].
+        items = [
+            (entry.get("value"), entry.get("probability"))
+            for entry in probs
+            if isinstance(entry, dict)
+        ]
+    else:
+        return None
+    for k, v in items:
+        key = str(k)
+        if key in valid_keys:
             try:
-                out[k] = float(v)
+                out[key] = float(v)
             except (TypeError, ValueError):
                 continue
     return out or None
+
+
+def _resolve_decision_request(
+    provider: str, settings: Mapping[str, Any]
+) -> tuple[str, dict[str, str], str, str] | None:
+    """Resolve ``(url, headers, dialect, model)`` for any configured decision provider."""
+    from .config import DECISION_SPECS, normalize_decision_url
+
+    cleaned = str(provider or "off").strip().lower()
+    spec = DECISION_SPECS.get(cleaned)
+    if spec is None:
+        return None
+    model = str(settings.get("decision_model") or "").strip() or spec["model"]
+    headers: dict[str, str] = {"Content-Type": "application/json"}
+
+    if cleaned == "llamacpp":
+        raw_url = str(settings.get("decision_local_url") or "http://127.0.0.1:9931").strip()
+        base_url, err = normalize_loopback_url(
+            raw_url, name="decision_local_url", probe_path="/health"
+        )
+        if err or not base_url:
+            return None
+        return f"{base_url}/v1/systemone", headers, "systemone", str(settings.get("decision_model") or "").strip()
+
+    if cleaned == "custom":
+        raw_url = str(settings.get("decision_model_base_url") or "").strip()
+        base_url, err = normalize_decision_url(raw_url)
+        if err or not base_url:
+            return None
+        fmt = str(settings.get("decision_model_format") or "auto").strip().lower()
+        lower = base_url.lower()
+        if fmt == "auto":
+            dialect = "openai" if lower.endswith("/decisions") else "systemone"
+        else:
+            dialect = "openai" if fmt == "openai" else "systemone"
+        if not (lower.endswith("/systemone") or lower.endswith("/decisions")):
+            suffix = "/v1/decisions" if dialect == "openai" else "/v1/systemone"
+            if lower.endswith("/v1"):
+                suffix = "/decisions" if dialect == "openai" else "/systemone"
+            base_url = f"{base_url}{suffix}"
+        key = str(settings.get("CUSTOM_DECISION_API_KEY") or "").strip()
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        return base_url, headers, dialect, str(settings.get("decision_model") or "").strip()
+
+    env_name = spec["env"]
+    key = str(settings.get(env_name) or "").strip() if env_name else ""
+    if env_name and not key:
+        return None
+    auth = spec["auth"]
+    if auth == "x-goog-api-key":
+        headers["x-goog-api-key"] = key
+    elif auth == "x-api-key":
+        headers["X-API-Key"] = key
+    elif auth == "bearer" and key:
+        headers["Authorization"] = f"Bearer {key}"
+    return spec["url"], headers, spec["dialect"], model
+
+
+def _decision_choice_body(
+    model: str, query: str, criteria: dict[str, str], dialect: str
+) -> dict[str, Any]:
+    if dialect == "openai":
+        lines = "\n".join(f"- {k}: {v}" for k, v in criteria.items())
+        body: dict[str, Any] = {
+            "input": f"Query: {query}\n\nProviders:\n{lines}",
+            "questions": [
+                {
+                    "name": "provider",
+                    "type": "choice",
+                    "instructions": "Select the best search provider.",
+                    "choices": [{"value": k, "description": v} for k, v in criteria.items()],
+                }
+            ],
+        }
+    elif dialect == "gemini":
+        body = {
+            "input": query,
+            "questions": {
+                "provider": {
+                    "type": "choice",
+                    "instructions": "Choose the best search provider for this query.",
+                    "criteria": criteria,
+                }
+            },
+        }
+    else:
+        body = {
+            "state": query,
+            "questions": {
+                "provider": {
+                    "type": "choice",
+                    "instructions": "Choose the best search provider for this query.",
+                    "criteria": criteria,
+                }
+            },
+        }
+    if model:
+        body["model"] = model
+    return body
+
+
+def _decision_noul_body(
+    model: str, input_text: str, count: int, dialect: str
+) -> dict[str, Any]:
+    if dialect == "openai":
+        body: dict[str, Any] = {
+            "input": input_text,
+            "questions": [
+                {
+                    "name": f"r{i}",
+                    "type": "predicate",
+                    "instructions": f"Is search result #{i} directly relevant and useful for answering the query?",
+                }
+                for i in range(count)
+            ],
+        }
+    else:
+        dict_questions = {
+            f"r{i}": {
+                "type": "noul",
+                "instructions": f"Is search result #{i} directly relevant and useful for answering the query?",
+            }
+            for i in range(count)
+        }
+        body = {
+            ("input" if dialect == "gemini" else "state"): input_text,
+            "questions": dict_questions,
+        }
+    if model:
+        body["model"] = model
+    return body
 
 
 def decide_provider_probabilities(
@@ -1650,119 +1797,36 @@ def decide_provider_probabilities(
     timeout: float = 1.5,
     client: Any = None,
 ) -> dict[str, float] | None:
-    """Evaluate candidate search providers with a System-1 ML Decision Model.
+    """Evaluate candidate search providers with any configured System-1 ML Decision Model.
 
-    Supports ``gemini`` (``gemini-decision-2``), ``openai`` (``gpt-6-luna``),
-    ``typesafe`` (``jev-latest`` / ``/v1/systemone``), and loopback ``llamacpp``
-    (``/v1/systemone``). Returns ``None`` on ``off``, missing credentials, or error.
+    Supports all ``DECISION_SPECS`` providers (``gemini``, ``openrouter``, ``fastino``,
+    ``nace``, ``subq``, ``liquid``, ``perplexity``, ``nvidia``, ``typesafe``, ``openai``,
+    loopback ``llamacpp``) plus ``custom`` endpoints. Returns ``None`` on ``off``, missing
+    credentials, or error.
     """
     cleaned = str(provider or "off").strip().lower()
     if cleaned == "off" or len(options) < 2:
         return None
 
     cfg = settings or {}
+    resolved = _resolve_decision_request(cleaned, cfg)
+    if resolved is None:
+        return None
+    url, headers, dialect, model = resolved
     criteria = {str(k): str(v) for k, v in options.items()}
     valid_keys = set(criteria)
-    model_override = str(cfg.get("decision_model") or "").strip()
 
     from .backends._http import new_client
 
     owns = client is None
     http = client or new_client(timeout)
     try:
-        if cleaned == "gemini":
-            key = str(cfg.get("GEMINI_API_KEY") or "").strip()
-            if not key:
-                return None
-            model = model_override or "gemini-decision-2"
-            resp = http.post(
-                "https://generativelanguage.googleapis.com/v1beta/decisions",
-                headers={"x-goog-api-key": key, "Content-Type": "application/json"},
-                json={
-                    "model": model,
-                    "input": query,
-                    "questions": {
-                        "provider": {
-                            "type": "choice",
-                            "instructions": "Choose the best search provider for this query.",
-                            "criteria": criteria,
-                        }
-                    },
-                },
-                timeout=timeout,
-            )
-        elif cleaned == "openai":
-            key = str(cfg.get("OPENAI_API_KEY") or "").strip()
-            if not key:
-                return None
-            model = model_override or "gpt-6-luna"
-            lines = "\n".join(f"- {k}: {v}" for k, v in criteria.items())
-            resp = http.post(
-                "https://api.openai.com/v1/decisions",
-                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-                json={
-                    "model": model,
-                    "input": f"Query: {query}\n\nProviders:\n{lines}",
-                    "questions": [
-                        {
-                            "name": "provider",
-                            "type": "choice",
-                            "instructions": "Select the best search provider.",
-                            "choices": list(criteria.keys()),
-                        }
-                    ],
-                },
-                timeout=timeout,
-            )
-        elif cleaned == "typesafe":
-            key = str(cfg.get("TYPESAFE_API_KEY") or "").strip()
-            if not key:
-                return None
-            model = model_override or "jev-latest"
-            resp = http.post(
-                "https://api.typesafe.ai/v1/systemone",
-                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-                json={
-                    "model": model,
-                    "state": query,
-                    "questions": {
-                        "provider": {
-                            "type": "choice",
-                            "instructions": "Choose the best search provider for this query.",
-                            "criteria": criteria,
-                        }
-                    },
-                },
-                timeout=timeout,
-            )
-        elif cleaned == "llamacpp":
-            raw_url = str(cfg.get("decision_local_url") or "http://127.0.0.1:9931").strip()
-            base_url, err = normalize_loopback_url(
-                raw_url, name="decision_local_url", probe_path="/health"
-            )
-            if err or not base_url:
-                return None
-            body: dict[str, Any] = {
-                "state": query,
-                "questions": {
-                    "provider": {
-                        "type": "choice",
-                        "instructions": "Choose the best search provider for this query.",
-                        "criteria": criteria,
-                    }
-                },
-            }
-            if model_override:
-                body["model"] = model_override
-            resp = http.post(
-                f"{base_url}/v1/systemone",
-                headers={"Content-Type": "application/json"},
-                json=body,
-                timeout=timeout,
-            )
-        else:
-            return None
-
+        resp = http.post(
+            url,
+            headers=headers,
+            json=_decision_choice_body(model, query, criteria, dialect),
+            timeout=timeout,
+        )
         if resp.status_code >= 400:
             return None
         return _extract_choice_probabilities(resp.json(), valid_keys)
@@ -1819,89 +1883,29 @@ def _rerank_decision(
     if provider == "off":
         raise _RerankFailure("decision_provider_off")
 
-    model_override = str(settings.get("decision_model") or "").strip()
+    resolved = _resolve_decision_request(provider, settings)
+    if resolved is None:
+        if provider == "llamacpp":
+            return None
+        if provider == "custom":
+            raise _RerankFailure("invalid_endpoint")
+        raise _RerankFailure("missing_key")
+    url, headers, dialect, model = resolved
+
     items_text = "\n".join(f"{i}. {_document(r)}" for i, r in enumerate(rows))
     input_text = f"Query: {query}\n\nCandidate search results:\n{items_text}"
-    dict_questions = {
-        f"r{i}": {
-            "type": "noul",
-            "instructions": f"Is search result #{i} directly relevant and useful for answering the query?",
-        }
-        for i in range(len(rows))
-    }
 
     from .backends._http import new_client
 
     owns = client is None
     http = client or new_client(timeout)
     try:
-        if provider == "gemini":
-            key = str(settings.get("GEMINI_API_KEY") or "").strip()
-            if not key:
-                raise _RerankFailure("missing_key")
-            resp = http.post(
-                "https://generativelanguage.googleapis.com/v1beta/decisions",
-                headers={"x-goog-api-key": key, "Content-Type": "application/json"},
-                json={
-                    "model": model_override or "gemini-decision-2",
-                    "input": input_text,
-                    "questions": dict_questions,
-                },
-                timeout=timeout,
-            )
-        elif provider == "openai":
-            key = str(settings.get("OPENAI_API_KEY") or "").strip()
-            if not key:
-                raise _RerankFailure("missing_key")
-            resp = http.post(
-                "https://api.openai.com/v1/decisions",
-                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-                json={
-                    "model": model_override or "gpt-6-luna",
-                    "input": input_text,
-                    "questions": [
-                        {
-                            "name": f"r{i}",
-                            "type": "noul",
-                            "instructions": f"Is search result #{i} directly relevant and useful for the query?",
-                        }
-                        for i in range(len(rows))
-                    ],
-                },
-                timeout=timeout,
-            )
-        elif provider == "typesafe":
-            key = str(settings.get("TYPESAFE_API_KEY") or "").strip()
-            if not key:
-                raise _RerankFailure("missing_key")
-            resp = http.post(
-                "https://api.typesafe.ai/v1/systemone",
-                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-                json={
-                    "model": model_override or "jev-latest",
-                    "state": input_text,
-                    "questions": dict_questions,
-                },
-                timeout=timeout,
-            )
-        elif provider == "llamacpp":
-            raw_url = str(settings.get("decision_local_url") or "http://127.0.0.1:9931").strip()
-            base_url, err = normalize_loopback_url(
-                raw_url, name="decision_local_url", probe_path="/health"
-            )
-            if err or not base_url:
-                return None
-            body: dict[str, Any] = {"state": input_text, "questions": dict_questions}
-            if model_override:
-                body["model"] = model_override
-            resp = http.post(
-                f"{base_url}/v1/systemone",
-                headers={"Content-Type": "application/json"},
-                json=body,
-                timeout=timeout,
-            )
-        else:
-            return None
+        resp = http.post(
+            url,
+            headers=headers,
+            json=_decision_noul_body(model, input_text, len(rows), dialect),
+            timeout=timeout,
+        )
 
         if resp.status_code >= 400:
             raise _RerankFailure(f"http_{resp.status_code}")

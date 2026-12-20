@@ -23,6 +23,7 @@ from typing import Any, Callable, Mapping
 from . import __version__
 from .backends import BACKEND_MODULES, Backend, make_backend, specs
 from .config import (
+    DECISION_FORMATS,
     DECISION_PROVIDERS,
     DEFAULTS,
     EXTRA_ENVS,
@@ -38,6 +39,7 @@ from .config import (
     configured_backends,
     disabled_set,
     is_slot_disabled,
+    normalize_decision_url,
     load_settings,
     manifest_schema,
     normalize_cdp_url,
@@ -112,6 +114,8 @@ EDITABLE_KEYS: tuple[str, ...] = (
     "reranker_ollama_url",
     "decision_model_provider",
     "decision_model",
+    "decision_model_base_url",
+    "decision_model_format",
     "decision_local_url",
     "reranker_llamacpp_url",
     "reranker_llamacpp_model",
@@ -125,6 +129,13 @@ ALLOWED_KEY_ENVS: frozenset[str] = frozenset(
         "JINA_API_KEY",
         "OPENAI_API_KEY",
         "TYPESAFE_API_KEY",
+        "OPENROUTER_API_KEY",
+        "FASTINO_API_KEY",
+        "NACE_API_KEY",
+        "SUBQ_API_KEY",
+        "LIQUID_API_KEY",
+        "NVIDIA_API_KEY",
+        "CUSTOM_DECISION_API_KEY",
     )
 )
 
@@ -887,6 +898,14 @@ def save_settings_payload(
         dprov = str(values["decision_model_provider"]).strip().lower()
         if dprov not in DECISION_PROVIDERS:
             return {"ok": False, "error": f"decision_model_provider must be one of: {', '.join(DECISION_PROVIDERS)}"}
+    if "decision_model_format" in values:
+        dfmt = str(values["decision_model_format"]).strip().lower()
+        if dfmt not in DECISION_FORMATS:
+            return {"ok": False, "error": f"decision_model_format must be one of: {', '.join(DECISION_FORMATS)}"}
+    if "decision_model_base_url" in values and str(values["decision_model_base_url"] or "").strip():
+        _, durl_error = normalize_decision_url(values["decision_model_base_url"])
+        if durl_error:
+            return {"ok": False, "error": durl_error}
     if "decision_local_url" in values and str(values["decision_local_url"] or "").strip():
         _, dlocal_error = normalize_loopback_url(
             values["decision_local_url"], name="decision_local_url", probe_path="/health"
@@ -941,6 +960,8 @@ def save_settings_payload(
             "cdp_url",
             "reranker_mode",
             "decision_model_provider",
+            "decision_model_base_url",
+            "decision_model_format",
             "reranker_llamacpp_url",
             "decision_local_url",
         )
