@@ -61,18 +61,91 @@ reserve for whatever is behind it.
 
 ## Ranking, ML decision models, and re-ranker settings
 
+The shipped defaults are unchanged: `reranker_mode` is `local` and `search_fanout` is `1`.
+For research queries with a Gemini key, the recommended preset is `search_fanout: 3` with
+`reranker_mode: gemini_choice`. That is a configuration recommendation only; it makes no
+claim about accuracy, latency, or cost, which depend on the backends and models in use.
+
 | Key | Type | Default | Effect |
 |---|---|---|---|
-| `adaptive_routing` | bool | `true` | Score providers within each tier by query intent, rolling reliability, latency EMA, and result quality. |
-| `search_fanout` | int | `1` | Top providers to query concurrently (`1` = sequential free-first, `2` or `3` = parallel RRF fusion). |
-| `decision_model_provider` | str | `off` | Optional System-1 ML decision model: `off`, `gemini` (`gemini-decision-1`), `openai` (`gpt-6-luna`), `typesafe` (`jev-latest`), or loopback `llamacpp` (`/v1/systemone`). |
-| `decision_model` | str | `""` | Optional model override for `decision_model_provider` (defaults to provider's System-1 model or `LiquidAI/d1-2B-GGUF`). |
+| `quality_routing` | bool | `true` | In adaptive auto routing, adjust within tiers using per-slot intent history, observed page readability, small cost penalties and provider priors. Disable for the previous adaptive formula. |
+| `extraction_probe` | bool | `false` | After successful `gemini_choice` or `gemini` ranking, check up to two public links by HTTP, including robots checks. Contacts result sites during search. No browser or vendor extraction. Adds up to 1.5 s of waiting within the remaining budget. |
+| `adaptive_routing` | bool | `true` | Score providers within each tier by query intent, rolling reliability, latency EMA, and result quality. This orders *providers*; it is not the result re-ranker. |
+| `search_fanout` | int | `1` | Top providers to query (`1` = sequential free-first, `2` or `3` = parallel with RRF fusion of the successful batches). Fan-out creates the fusion order that `reranker_fallback: rrf` preserves and that `reranker_rrf_weight` can blend into `gemini_choice`; at `1` there is a single provider order and no fusion to preserve or blend. |
+| `decision_model_provider` | str | `off` | Optional System-1 ML decision model for provider routing and for `reranker_mode: decision`: `off`, `gemini` (`gemini-decision-2`), `openai` (`gpt-6-luna`), `typesafe` (`jev-latest`), or loopback `llamacpp` (`/v1/systemone`). `gemini_choice` does not require this to be set; see `decision_model` for the one case where it matters to that mode. |
+| `decision_model` | str | `""` | Optional model override for the configured decision provider (empty uses that provider's default System-1 model, or `LiquidAI/d1-2B-GGUF` for local `llamacpp`). For `reranker_mode: gemini_choice` it is used **only** when `decision_model_provider` is `gemini`; otherwise `gemini_choice` uses its default `gemini-decision-2`. |
 | `decision_local_url` | str | `http://127.0.0.1:9931` | Loopback URL for a local `llama.cpp` or Transformers `/v1/systemone` decision server. |
-| `reranker_mode` | str | `local` | Result ranking engine: `local` (BM25/RRF, or active ML decision model when enabled), `decision` (force ML decision model), `llamacpp` (local cross-encoder GGUF), `off`, `gemini`, `cohere`, `jina`, or `ollama`. |
-| `reranker_model` | str | `""` | Optional model override for `gemini`, `cohere`, `jina`, or `ollama` re-rankers. |
+| `reranker_mode` | str | `local` | Result ranking engine. `local` = explicit lexical re-ranking, even when decision routing is enabled; `decision` = pointwise `noul` scoring by the configured decision provider; `gemini_choice` = Gemini Decisions direct document criteria (URL, title, snippet), independent of routing; `gemini` = authority-aware generation prompt; `llamacpp` = local cross-encoder GGUF (Qwen, optional); `cohere`, `jina`, or `ollama` = those model re-rankers; `off` = raw order (provider or fused order, unchanged). |
+| `reranker_timeout_ms` | int | `1500` | Time bound, in milliseconds, for a model re-ranking attempt. Valid range `100..10000`; values outside it are clamped, and an unparsable value keeps the default. |
+| `reranker_fallback` | str | `rrf` | What happens when the requested re-ranker cannot be applied: `rrf` preserves the existing order (the RRF fusion order when fan-out fused several providers, otherwise the provider's order); `local` applies the local lexical re-ranker instead. An unrecognized value falls back to `rrf`. |
+| `reranker_rrf_weight` | int | `25` | Blend weight (`0..100`, clamped to that range) toward the RRF fusion order, used only by `gemini_choice` and only when fusion produced an RRF order to blend with. With no fusion (`search_fanout: 1`, or a single successful batch) there is nothing to blend, so the weight has no effect. Ignored by every other mode. |
+| `reranker_history` | bool | `true` | When on, a *successful* `gemini_choice` or `gemini` re-rank demotes domains already known to be inaccessible. It does not change `local`, `decision`, `off`, or a fallen-back result. |
+| `reranker_model` | str | `""` | Optional model override for the `gemini`, `cohere`, `jina`, or `ollama` re-rankers. It does not select the `gemini_choice` model; that is `gemini-decision-2` unless `decision_model` applies under the rule above. |
 | `reranker_ollama_url` | str | `http://127.0.0.1:11434` | Loopback Ollama base URL when `reranker_mode` is `ollama`. |
 | `reranker_llamacpp_url` | str | `http://127.0.0.1:9932` | Loopback URL for `llama-server --reranking` (`/v1/rerank`). |
-| `reranker_llamacpp_model` | str | `ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF` | Hugging Face GGUF repo for local cross-encoder re-ranking. |
+| `reranker_llamacpp_model` | str | `ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF` | Hugging Face GGUF repo for local cross-encoder re-ranking. Qwen remains optional: it is used only when `reranker_mode` is `llamacpp`. |
+
+### Ranking modes
+
+| `reranker_mode` | What orders the rows |
+|---|---|
+| `local` (default) | Explicit lexical (BM25-style) scoring of the candidate rows. It stays lexical even when `decision_model_provider` is set: decision routing may still order providers, but it no longer turns `local` into a decision re-ranker. |
+| `decision` | Pointwise `noul` questions to the configured `decision_model_provider` (`gemini`, `openai`, `typesafe`, or loopback `llamacpp`): one relevance judgment per document, then rows are ordered by those judgments. With the provider `off` there is nothing to call, so the fallback below applies. |
+| `gemini_choice` | Gemini Decisions, called directly with per-document criteria built from each row's URL, title, and snippet. Independent of routing: it does not need `decision_model_provider` set, and provider routing (adaptive or decision) does not change how documents are presented. Default model `gemini-decision-2`; `decision_model` overrides it only when `decision_model_provider` is `gemini`. Needs `GEMINI_API_KEY`. When RRF fusion ran, `reranker_rrf_weight` blends the fusion order into this ranking. |
+| `gemini` | A Gemini generation prompt that asks for a ranking, written to be authority-aware. Distinct from `gemini_choice`: this is the generation API, not the Decisions API. Needs `GEMINI_API_KEY`; `reranker_model` (or `gemini_model`) selects the generation model as before. |
+| `llamacpp` | Local cross-encoder GGUF served by `llama-server --reranking` (default Qwen3-Reranker). Optional and local; no key is involved. |
+| `cohere` / `jina` / `ollama` | That provider's re-ranker, using `reranker_model` where applicable. |
+| `off` | Raw order: the provider's order at fan-out `1`, or the RRF fusion order after fan-out. No re-ranking is attempted. |
+
+### Migration from the previous `local` behavior
+
+No migration is needed to keep the shipped defaults: `reranker_mode: local` with
+`search_fanout: 1` behaves as a self-contained lexical/local setup with no model call for
+re-ranking. Two deliberate behavior changes matter if you configured more than the defaults:
+
+- **`local` no longer borrows the decision model.** Previously, `reranker_mode: local`
+  combined with a configured `decision_model_provider` used that decision model to re-rank
+  results. Now `local` is always the explicit lexical re-ranker, even with decision
+  routing on. To keep the old behavior — decision-model re-ranking of documents — set
+  `reranker_mode: decision` explicitly.
+- **`gemini` and the new `gemini_choice` are different modes.** `gemini` keeps the
+  authority-aware generation prompt. `gemini_choice` is the Decisions-based mode described
+  above; switching to it does not require changing `decision_model_provider`, and setting
+  `decision_model_provider: gemini` only affects its model when `decision_model` is also set.
+
+Qwen/`llamacpp` setups are unaffected: `reranker_mode: llamacpp` still works as before and
+remains entirely optional.
+
+### Result metadata
+
+Every search row carries the ranking outcome separately from the search-backend
+outcome:
+
+| Field | Meaning |
+|---|---|
+| `reranker_requested` | The normalized `reranker_mode` that was configured for this search. |
+| `reranker` | The re-ranker that actually produced the returned order. Equal to `reranker_requested` on success; different after a fallback. |
+| `reranker_fallback_reason` | Present only when the requested re-ranker could not be applied and `reranker_fallback` was used; names why (for example a missing key, a timeout, or a provider error). Absent on a successful re-rank. |
+| `reranker_elapsed_ms` | Milliseconds spent in the re-ranking step for this search. |
+| `fallback_used` | Unchanged, and not a re-ranker field: it reports that an earlier *search backend* candidate failed or was held back, so a later backend answered. A re-ranker fallback does not set it, and a backend fallback does not imply a re-ranker fallback. |
+
+### Failure behavior
+
+A re-ranker failure never fails the search. If the requested mode cannot be applied —
+no credential or provider configured for it, `decision` with `decision_model_provider: off`,
+a loopback server that is unreachable, an HTTP/transport error, an unusable response, or
+the `reranker_timeout_ms` bound (`100..10000`, default `1500`) expiring — Sluice returns
+the rows anyway, ordered by `reranker_fallback`:
+
+- `rrf` (default): keep the order that already existed — RRF fusion order when fan-out
+  fused multiple providers, otherwise the single provider's order.
+- `local`: apply the explicit lexical `local` re-ranker.
+
+In that case `reranker` names the effective ordering (the preserved order or `local`),
+`reranker_requested` still shows the configured mode, `reranker_fallback_reason` says why
+the fallback happened, and the search rows themselves are otherwise unchanged. History
+demotion (`reranker_history`) is applied only after a *successful* `gemini_choice` or
+`gemini` re-rank, so a fallback result gets no history demotion from the re-ranker.
 
 ## Extraction, CDP, guardrails, and handoffs
 
@@ -197,7 +270,7 @@ same names are read from `os.environ`.
 | `TAVILY_API_KEY` | Tavily | yes, public endpoint |
 | `KEENABLE_API_KEY` | Keenable | yes, public endpoint |
 | `BRAVE_API_KEY` | Brave Search | no; Brave needs a key. `BRAVE_SEARCH_API_KEY` is a different key and is not accepted |
-| `GEMINI_API_KEY` | Google Gemini | no; used for Google Search grounding (`gemini-3.5-flash-lite`), Gemini Decision Model (`gemini-decision-1`), and Gemini re-ranking |
+| `GEMINI_API_KEY` | Google Gemini | no; used for Google Search grounding (`gemini-3.5-flash-lite`), Gemini Decision routing and pointwise `decision` re-ranking (`gemini-decision-2`), the `gemini_choice` Decisions re-ranker, and the authority-aware `gemini` generation re-ranker |
 | `PERPLEXITY_API_KEY` | Perplexity | no |
 | `XAI_API_KEY` | xAI | no |
 | `DEEPSEEK_API_KEY` | DeepSeek | no |

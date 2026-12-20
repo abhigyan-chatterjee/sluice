@@ -26,7 +26,12 @@ from .config import (
     DECISION_PROVIDERS,
     DEFAULTS,
     EXTRA_ENVS,
+    RERANKER_FALLBACKS,
     RERANKER_MODES,
+    RERANKER_RRF_WEIGHT_MAX,
+    RERANKER_RRF_WEIGHT_MIN,
+    RERANKER_TIMEOUT_MS_MAX,
+    RERANKER_TIMEOUT_MS_MIN,
     SEARCH_LEVEL_OPTIONS,
     SECRET_ENVS,
     backend_plan,
@@ -98,6 +103,12 @@ EDITABLE_KEYS: tuple[str, ...] = (
     "search_fanout",
     "reranker_mode",
     "reranker_model",
+    "reranker_timeout_ms",
+    "reranker_fallback",
+    "reranker_rrf_weight",
+    "reranker_history",
+    "quality_routing",
+    "extraction_probe",
     "reranker_ollama_url",
     "decision_model_provider",
     "decision_model",
@@ -210,6 +221,30 @@ def _p50_from(samples: list[float]) -> float | None:
     if len(ordered) % 2:
         return ordered[mid]
     return (ordered[mid - 1] + ordered[mid]) / 2.0
+
+
+def _complementarity_summary(state: Any) -> dict[str, Any]:
+    """Provider complementarity / learning diagnostics, or an empty version of it.
+
+    Guarded so ``/status`` never breaks on an older or mock store that has no
+    ``complementarity_summary`` (or whose implementation raises): learning
+    diagnostics are advisory and must stay separated from operational health.
+    """
+    empty: dict[str, Any] = {"providers": [], "pairs": [], "recommended_combos": []}
+    fn = getattr(state, "complementarity_summary", None)
+    if not callable(fn):
+        return empty
+    try:
+        raw = fn()
+    except Exception:  # noqa: BLE001 - diagnostics must never break status
+        return empty
+    if not isinstance(raw, Mapping):
+        return empty
+    summary: dict[str, Any] = {}
+    for key in ("providers", "pairs", "recommended_combos"):
+        value = raw.get(key)
+        summary[key] = list(value) if isinstance(value, (list, tuple)) else []
+    return summary
 
 
 def status_payload(
@@ -376,6 +411,11 @@ def status_payload(
 
     router_obj = Router(store=state, settings=settings)
     effective_candidates = router_obj.candidates("search", respect_store=False)
+    complementarity = _complementarity_summary(state)
+    learning_by_slot: dict[str, Any] = {}
+    for provider in complementarity.get("providers") or []:
+        if isinstance(provider, Mapping) and provider.get("slot") is not None:
+            learning_by_slot[str(provider["slot"])] = provider
     by_id = {b["id"]: b for b in backends}
     effective_routing: list[dict[str, Any]] = []
     for cand in effective_candidates:
@@ -384,6 +424,11 @@ def status_payload(
         state_key = cand.effective_state_key
         blocked = state.circuit_reason(state_key)
         decision = router_obj.score_candidate(cand)
+        learning_provider = (
+            learning_by_slot.get(cand.slot_id)
+            or learning_by_slot.get(cand.id)
+            or learning_by_slot.get(state_key)
+        )
         effective_routing.append(
             {
                 "slot_id": cand.slot_id or cand.id,
@@ -392,6 +437,12 @@ def status_payload(
                 "mode": cand.mode,
                 "tier": cand.tier,
                 "health": (slot_meta or b).get("health", "idle"),
+                # Learned result quality, kept distinct from operational ``health``.
+                "learning_quality": (
+                    learning_provider.get("quality_score")
+                    if isinstance(learning_provider, Mapping)
+                    else None
+                ),
                 "latency_p50_ms": (slot_meta or b).get("latency_p50_ms"),
                 "calls": (slot_meta or b).get("calls", 0),
                 "circuit_reason": blocked,
@@ -441,6 +492,7 @@ def status_payload(
         "jobs": recent_jobs,
         "browsers": det,
         "browser_gaps": missing_steps(_DetectionView(det), settings=settings),
+        "complementarity": complementarity,
     }
 
 
@@ -622,6 +674,9 @@ def test_payload(
         "mode": first.get("backend") and "routed" or None,
         "latency_ms": first.get("elapsed_ms") or elapsed_ms,
         "reranker": first.get("reranker"),
+        "reranker_requested": first.get("reranker_requested"),
+        "reranker_elapsed_ms": first.get("reranker_elapsed_ms"),
+        "reranker_fallback_reason": first.get("reranker_fallback_reason"),
         "decision_model": first.get("decision_model"),
         "decision_prob": first.get("decision_prob"),
         "rows": rows,
@@ -804,6 +859,30 @@ def save_settings_payload(
         rmode = str(values["reranker_mode"]).strip().lower()
         if rmode not in RERANKER_MODES:
             return {"ok": False, "error": f"reranker_mode must be one of: {', '.join(RERANKER_MODES)}"}
+    if "reranker_timeout_ms" in values:
+        timeout_val = int(values["reranker_timeout_ms"])
+        if timeout_val < RERANKER_TIMEOUT_MS_MIN or timeout_val > RERANKER_TIMEOUT_MS_MAX:
+            return {
+                "ok": False,
+                "error": (
+                    f"reranker_timeout_ms must be between {RERANKER_TIMEOUT_MS_MIN} "
+                    f"and {RERANKER_TIMEOUT_MS_MAX}"
+                ),
+            }
+    if "reranker_fallback" in values:
+        fallback_val = str(values["reranker_fallback"]).strip().lower()
+        if fallback_val not in RERANKER_FALLBACKS:
+            return {"ok": False, "error": f"reranker_fallback must be one of: {', '.join(RERANKER_FALLBACKS)}"}
+    if "reranker_rrf_weight" in values:
+        weight_val = int(values["reranker_rrf_weight"])
+        if weight_val < RERANKER_RRF_WEIGHT_MIN or weight_val > RERANKER_RRF_WEIGHT_MAX:
+            return {
+                "ok": False,
+                "error": (
+                    f"reranker_rrf_weight must be between {RERANKER_RRF_WEIGHT_MIN} "
+                    f"and {RERANKER_RRF_WEIGHT_MAX}"
+                ),
+            }
     if "decision_model_provider" in values:
         dprov = str(values["decision_model_provider"]).strip().lower()
         if dprov not in DECISION_PROVIDERS:

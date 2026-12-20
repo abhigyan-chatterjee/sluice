@@ -199,3 +199,82 @@ def test_ladder_fetch_uses_repo_fast_path_when_enabled_and_skips_when_disabled()
     assert normal["stage"] == "http"
     assert "api.github.com/repos/org/repo" not in seen_paths
     assert "From HTML" in normal["raw_content"]
+
+
+# ── Stack Exchange & PubChem official API fast-paths ─────────────────────────────
+
+
+def test_parse_stackexchange_url_variants():
+    from sluice.repo_fetch import parse_stackexchange_url
+
+    assert parse_stackexchange_url("https://stackoverflow.com/questions/11227809/foo") == {
+        "kind": "stackexchange", "site": "stackoverflow", "question_id": 11227809
+    }
+    assert parse_stackexchange_url("https://physics.stackexchange.com/q/788203") == {
+        "kind": "stackexchange", "site": "physics", "question_id": 788203
+    }
+    assert parse_stackexchange_url("https://meta.stackexchange.com/questions/123") is None
+    assert parse_stackexchange_url("https://stackoverflow.com/tags/python") is None
+
+
+def test_parse_pubchem_url_variants():
+    from sluice.repo_fetch import parse_pubchem_url
+
+    assert parse_pubchem_url("https://pubchem.ncbi.nlm.nih.gov/element/W") == {
+        "kind": "pubchem_element", "identifier": "W"
+    }
+    assert parse_pubchem_url("https://pubchem.ncbi.nlm.nih.gov/compound/2244") == {
+        "kind": "pubchem_compound", "by": "cid", "identifier": "2244"
+    }
+    assert parse_pubchem_url("https://pubchem.ncbi.nlm.nih.gov/compound/aspirin") == {
+        "kind": "pubchem_compound", "by": "name", "identifier": "aspirin"
+    }
+    assert parse_pubchem_url("https://pubchem.ncbi.nlm.nih.gov/docs/") is None
+
+
+def test_fetch_stackexchange_question_and_answers():
+    from sluice.repo_fetch import fetch_repo_url
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/answers"):
+            return httpx.Response(200, json={"items": [
+                {"score": 2, "is_accepted": False, "owner": {"display_name": "A"}, "body": "<p>Second</p>"},
+                {"score": 5, "is_accepted": True, "owner": {"display_name": "B"}, "body": "<p>Accepted answer</p>"},
+            ]})
+        return httpx.Response(200, json={"items": [
+            {"title": "Weight in vacuum?", "score": 3, "tags": ["physics"], "body": "<p>Equal mass?</p>"},
+        ]})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    out = fetch_repo_url("https://physics.stackexchange.com/questions/788203/test", client=client)
+    assert out is not None and out.stage == "stackexchange_api" and out.block_class == "ok"
+    assert "Weight in vacuum?" in out.content
+    assert "Accepted answer" in out.content
+    assert out.content.index("Accepted answer") < out.content.index("Second")
+
+
+def test_fetch_pubchem_element_and_compound():
+    from sluice.repo_fetch import fetch_repo_url
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "periodictable" in request.url.path:
+            return httpx.Response(200, json={"Table": {
+                "Columns": {"Column": ["AtomicNumber", "Symbol", "Name", "AtomicWeight", "GroupBlock"]},
+                "Row": [{"Cell": ["74", "W", "Tungsten", "183.84", "Transition metal"]}],
+            }})
+        if "pug_view" in request.url.path:
+            return httpx.Response(200, json={"Record": {"Section": [
+                {"Information": [{"Value": {"StringWithMarkup": [{"String": "Hard steel-grey metal."}]}}]}
+            ]}})
+        return httpx.Response(200, json={"PropertyTable": {"Properties": [
+            {"CID": 2244, "Title": "Aspirin", "MolecularFormula": "C9H8O4", "MolecularWeight": "180.16"}
+        ]}})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    el = fetch_repo_url("https://pubchem.ncbi.nlm.nih.gov/element/W", client=client)
+    assert el is not None and el.stage == "pubchem_api" and el.block_class == "ok"
+    assert "Tungsten (W)" in el.content and "Hard steel-grey metal." in el.content
+
+    cp = fetch_repo_url("https://pubchem.ncbi.nlm.nih.gov/compound/aspirin", client=client)
+    assert cp is not None and cp.stage == "pubchem_api" and cp.block_class == "ok"
+    assert "C9H8O4" in cp.content and "2244" in cp.content

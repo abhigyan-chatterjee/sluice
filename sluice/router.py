@@ -38,6 +38,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Sequence
+from urllib.parse import urlsplit
 
 from .backends import BACKEND_MODULES, Backend, make_backend
 from .config import (
@@ -47,8 +48,12 @@ from .config import (
     parse_routing_order,
     tier_order,
 )
+from . import quality
 from .ranking import (
     PROVIDER_CRITERIA,
+    assess_evidence_completeness,
+    assess_source_authority,
+    canonical_url,
     decide_provider_probabilities,
     detect_intent,
     fuse_results,
@@ -296,7 +301,7 @@ class Router:
                 stats = self._store.recent_backend_stats(candidate.effective_state_key)
                 if stats["calls"] == 0 and candidate.effective_state_key != candidate.id:
                     stats = self._store.recent_backend_stats(candidate.id)
-        return score_provider(
+        scored = score_provider(
             candidate.id,
             intent=intent,
             latency_ema_ms=ema,
@@ -304,6 +309,202 @@ class Router:
             recent_ok=int(stats["ok"]),
             avg_quality=stats["avg_quality"],
         )
+
+        if query and quality.enabled(self._settings):
+            try:
+                slot = candidate.slot_id or candidate.id
+                if self._store is not None:
+                    getter = getattr(self._store, "learning_stats", None)
+                    history = getter(slot, intent) if callable(getter) else self._store.retrieval_stats(slot, intent)
+                else:
+                    history = {}
+                cost = float(candidate.backend.cost_per_call() or 0) if candidate.tier == "paid" else 0.
+                scored["operational_health"] = scored["score"]
+                scored["learning_quality"] = round(quality.retrieval_quality_score(history), 4)
+                scored["score"] = quality.adjust(scored["score"], candidate.id, intent, history, cost)
+            except Exception:
+                logger.debug("Category statistics unavailable", exc_info=True)
+        return scored
+
+    def _observe(self, candidate, intent, result, limit):
+        if self._store is None or not quality.enabled(self._settings):
+            return
+        try:
+            hits = (result.get("results") or []) if result.get("ok") else []
+            self._store.record_retrieval(
+                candidate.slot_id or candidate.id, intent, measure_result_quality(hits, limit),
+                [row["url"] for row in hits[:limit] if row.get("url")],
+            )
+        except Exception:
+            logger.debug("Could not record retrieval", exc_info=True)
+
+    def _record_fanout_learning(
+        self,
+        query: str,
+        intent: str,
+        slot_batches: Sequence[tuple[str, list[dict[str, Any]]]],
+        failed_slots: Sequence[str],
+        ranked_rows: Sequence[Mapping[str, Any]],
+    ) -> None:
+        if self._store is None or not quality.enabled(self._settings):
+            return
+        rec_outcome = getattr(self._store, "record_provider_outcome", None)
+        rec_pair = getattr(self._store, "record_pair_complementarity", None)
+        if not callable(rec_outcome) and not callable(rec_pair):
+            return
+        try:
+            # Map canonical URL -> row metrics from final ranked rows where available.
+            row_by_url: dict[str, Mapping[str, Any]] = {}
+            top_k = max(1, len(ranked_rows))
+            contrib_counts: dict[str, int] = {sl: 0 for sl, _ in slot_batches}
+            # Track which slots supplied each URL.
+            slot_url_sets: dict[str, set[str]] = {}
+            slot_auth_domains: dict[str, set[str]] = {}
+            slot_metrics: dict[str, list[tuple[float, float, float]]] = {}
+
+            for r in ranked_rows:
+                cu = canonical_url(str(r.get("url") or ""))
+                if cu:
+                    row_by_url[cu] = r
+                # Attribute top-k contribution to every contributing slot/source.
+                raw_sources = r.get("sources") or []
+                matched_slots: set[str] = set()
+                if isinstance(raw_sources, (list, tuple, set)):
+                    for src in raw_sources:
+                        s_name = str(src).strip()
+                        if s_name in contrib_counts:
+                            matched_slots.add(s_name)
+                row_slot = str(r.get("slot") or r.get("backend") or "").strip()
+                if row_slot in contrib_counts:
+                    matched_slots.add(row_slot)
+                for s_name in matched_slots:
+                    contrib_counts[s_name] += 1
+
+            for sl, rows in slot_batches:
+                urls: set[str] = set()
+                auth_doms: set[str] = set()
+                metrics: list[tuple[float, float, float]] = []
+                for row in rows:
+                    raw_url = str(row.get("url") or "")
+                    cu = canonical_url(raw_url)
+                    if not cu:
+                        continue
+                    urls.add(cu)
+                    ranked_ref = row_by_url.get(cu)
+                    if ranked_ref is not None and ranked_ref.get("source_authority") is not None:
+                        auth = float(ranked_ref["source_authority"])
+                    else:
+                        auth = assess_source_authority(
+                            raw_url,
+                            str(row.get("title") or ""),
+                            str(row.get("description") or ""),
+                            query=query,
+                            intent=intent,
+                        )
+                    if ranked_ref is not None and ranked_ref.get("evidence_completeness") is not None:
+                        comp = float(ranked_ref["evidence_completeness"])
+                    else:
+                        comp = assess_evidence_completeness(query, row)
+                    if ranked_ref is not None and ranked_ref.get("relevance_norm") is not None:
+                        rel = float(ranked_ref["relevance_norm"])
+                    elif ranked_ref is not None and ranked_ref.get("reranker_probability") is not None:
+                        rel = float(ranked_ref["reranker_probability"])
+                    else:
+                        rel = comp
+                    metrics.append((max(0.0, min(1.0, rel)), max(0.0, min(1.0, auth)), max(0.0, min(1.0, comp))))
+                    if auth >= 0.75:
+                        host = (urlsplit(raw_url).hostname or "").lower()
+                        if host:
+                            auth_doms.add(host)
+                slot_url_sets[sl] = urls
+                slot_auth_domains[sl] = auth_doms
+                slot_metrics[sl] = metrics
+
+            # Combined quality of the final top-k result set (for pairwise score).
+            if ranked_rows:
+                comb_scores = []
+                for r in ranked_rows:
+                    a = float(r.get("source_authority") if r.get("source_authority") is not None else 0.5)
+                    c = float(r.get("evidence_completeness") if r.get("evidence_completeness") is not None else 0.5)
+                    rel = float(r.get("relevance_norm") if r.get("relevance_norm") is not None else c)
+                    comb_scores.append(0.45 * rel + 0.30 * a + 0.25 * c)
+                combined_quality = sum(comb_scores) / len(comb_scores)
+            else:
+                combined_quality = 0.0
+
+            all_slots = [sl for sl, _ in slot_batches]
+            pairwise_ov: dict[tuple[str, str], float] = {}
+            if len(all_slots) >= 2:
+                for i in range(len(all_slots)):
+                    for j in range(i + 1, len(all_slots)):
+                        sa, sb = all_slots[i], all_slots[j]
+                        ua, ub = slot_url_sets[sa], slot_url_sets[sb]
+                        union = len(ua | ub)
+                        inter = len(ua & ub)
+                        ov = (inter / union) if union else 0.0
+                        pairwise_ov[(sa, sb)] = ov
+                        pairwise_ov[(sb, sa)] = ov
+                        if callable(rec_pair):
+                            rec_pair(
+                                sa,
+                                sb,
+                                intent,
+                                overlap=ov,
+                                combined_quality=combined_quality,
+                                unique_a=len(ua - ub),
+                                unique_b=len(ub - ua),
+                            )
+
+            if callable(rec_outcome):
+                for sl in all_slots:
+                    urls = slot_url_sets[sl]
+                    others_urls: set[str] = set()
+                    others_auth: set[str] = set()
+                    ovs: list[float] = []
+                    for other in all_slots:
+                        if other == sl:
+                            continue
+                        others_urls |= slot_url_sets[other]
+                        others_auth |= slot_auth_domains[other]
+                        if (sl, other) in pairwise_ov:
+                            ovs.append(pairwise_ov[(sl, other)])
+                    uniq_urls = len(urls - others_urls)
+                    uniq_auth = len(slot_auth_domains[sl] - others_auth)
+                    avg_ov = (sum(ovs) / len(ovs)) if ovs else 0.0
+                    ms = slot_metrics[sl]
+                    if ms:
+                        avg_rel = sum(x[0] for x in ms) / len(ms)
+                        avg_auth = sum(x[1] for x in ms) / len(ms)
+                        avg_comp = sum(x[2] for x in ms) / len(ms)
+                    else:
+                        avg_rel = avg_auth = avg_comp = 0.0
+                    rec_outcome(
+                        sl,
+                        intent,
+                        relevance=avg_rel,
+                        authority=avg_auth,
+                        completeness=avg_comp,
+                        unique_urls=uniq_urls,
+                        unique_auth_domains=uniq_auth,
+                        overlap_ratio=avg_ov,
+                        top_k_contrib=contrib_counts[sl] / top_k,
+                        ok=True,
+                    )
+                for fsl in failed_slots:
+                    rec_outcome(
+                        fsl,
+                        intent,
+                        relevance=0.0,
+                        authority=0.0,
+                        completeness=0.0,
+                        unique_urls=0,
+                        unique_auth_domains=0,
+                        overlap_ratio=0.0,
+                        top_k_contrib=0.0,
+                        ok=False,
+                    )
+        except Exception:
+            logger.debug("Could not record fan-out learning", exc_info=True)
 
     def candidates(
         self, capability: str = "search", query: str = "", *, respect_store: bool = True
@@ -465,7 +666,33 @@ class Router:
             mode_parts.append(f"f{fanout}:{reranker_mode}")
         if decision_provider != "off":
             mode_parts.append(f"d:{decision_provider}")
+        use_history = reranker_mode in {"gemini_choice", "gemini"} and self._settings.get("reranker_history", True)
+        if reranker_mode not in {"local", "off"} or decision_provider != "off":
+            # Never reuse pre-migration lexical fallbacks as a successful model ranking.
+            policy = {name: self._settings.get(name) for name in (
+                "decision_model", "reranker_model", "gemini_model", "reranker_llamacpp_model",
+                "reranker_rrf_weight", "reranker_timeout_ms", "reranker_history", "reranker_fallback",
+            )}
+            mode_parts.append("rank5:" + json.dumps(policy, sort_keys=True))
+        probe = bool(self._settings.get("extraction_probe", False)) and reranker_mode in {"gemini_choice", "gemini"}
+        fetch_limit = max(2, safe_limit) if probe else safe_limit
+        if quality.enabled(self._settings) or probe or reranker_mode in {"gemini_choice", "gemini"}:
+            mode_parts.append(f"quality2:{int(quality.enabled(self._settings))}:{int(probe)}")
+            mode_parts.append(json.dumps({k: self._settings.get(k) for k in (
+                "routing_mode", "routing_order", "disabled_providers", "adaptive_routing",
+                "blocked_domains", "allowed_domains", "tier_order",
+            )}, sort_keys=True, default=str))
         cache_mode = "|".join(mode_parts)
+
+        def unresolved(domains: set[str]) -> dict[str, str]:
+            if not use_history or self._store is None:
+                return {}
+            history = {}
+            for domain in domains:
+                record = self._store.domain_memory_get(domain)
+                if record and not record.get("stage_that_worked") and record.get("block_class"):
+                    history[domain] = record["block_class"]
+            return history
 
         namespace = NS_SEARCH_NEWS if qclass == "news" else NS_SEARCH_GENERAL
         ttl = self._int_setting(
@@ -486,19 +713,25 @@ class Router:
             # A cached answer from a backend/slot that has since been disabled is stale policy.
             if hit is not None and not self._routable(hit.get("backend"), hit.get("slot")):
                 hit = None
+            if hit is not None and use_history:
+                old_blocks = hit.get("ranking_blocks") or {}
+                # Check demoted hosts too: a successful extraction can restore a dropped result.
+                if unresolved(_domains(hit_rows) | set(old_blocks)) != old_blocks:
+                    hit = None
             if hit is not None:
                 rows = []
                 for row in hit_rows:
                     cached_row = dict(row)
+                    cached_row.setdefault("backend", hit.get("backend"))
+                    cached_row.setdefault("tier", hit.get("tier"))
                     cached_row.update(
-                        backend=hit.get("backend"),
-                        tier=hit.get("tier"),
+                        reranker_elapsed_ms=0,
                         cached=True,
                         fallback_used=False,
                         elapsed_ms=0,
                     )
                     if hit.get("slot"):
-                        cached_row["slot"] = hit.get("slot")
+                        cached_row.setdefault("slot", hit.get("slot"))
                     rows.append(cached_row)
                 return {"success": True, "data": {"web": rows}}
 
@@ -514,6 +747,31 @@ class Router:
         per_backend = self._int_setting("per_backend_budget_ms", PER_BACKEND_BUDGET_MS) / 1000.0
         total = self._int_setting("total_budget_ms", TOTAL_BUDGET_MS) / 1000.0
         started = self._clock()
+
+        def rank_candidates(pool: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, str]]:
+            blocks = unresolved(_domains(pool)) if use_history else {}
+            rows = rerank_results(
+                query, pool, mode=reranker_mode, settings=self._settings, intent=intent,
+                limit=fetch_limit,
+                timeout=total - (self._clock() - started), history=blocks,
+            )
+            if probe and rows and rows[0].get("reranker") == reranker_mode:
+                quality.check_leaders(rows, total - (self._clock() - started), self._settings, query)
+            return rows[:safe_limit], blocks
+
+        def cache_ranked(rows: list[dict[str, Any]], lead: Candidate, blocks: dict[str, str]) -> None:
+            if self._store is None or (rows and rows[0].get("reranker_fallback_reason")):
+                return
+            payload = {
+                "rows": [_strip_meta(row) for row in rows], "limit": safe_limit,
+                "backend": lead.id, "slot": lead.slot_id or lead.id, "tier": lead.tier,
+                "ranking_blocks": blocks,
+            }
+            self._store.cache_put(namespace, key, payload, ttl)
+            base = self._store.cache_get(namespace, base_key)
+            if base is None or safe_limit >= int(base.get("limit") or 0):
+                self._store.cache_put(namespace, base_key, payload, ttl)
+
         reasons: list[str] = []
         attempted = 0
         skipped = 0
@@ -540,7 +798,7 @@ class Router:
                 if remaining > 0:
                     def _run_one(cand: Candidate, win: float) -> tuple[Candidate, dict[str, Any], float]:
                         t0 = self._clock()
-                        res = self._call_search(cand, query, safe_limit, freshness, win)
+                        res = self._call_search(cand, query, fetch_limit, freshness, win)
                         ms = round(max(0.0, self._clock() - t0) * 1000, 1)
                         return cand, res, ms
 
@@ -562,9 +820,12 @@ class Router:
                         outcomes = [f.result() for f in futs]
 
                     ok_batches: list[list[dict[str, Any]]] = []
+                    slot_batches: list[tuple[str, list[dict[str, Any]]]] = []
+                    failed_slots: list[str] = []
                     lead_cand: Candidate | None = None
                     lead_ms = 0.0
                     for cand, res, ms in outcomes:
+                        self._observe(cand, intent, res, fetch_limit)
                         sk = cand.effective_state_key
                         lbl = cand.slot_id or cand.id
                         if res.get("ok"):
@@ -580,16 +841,18 @@ class Router:
                                 elapsed_ms=ms,
                             )
                             ok_batches.append(stamped)
+                            slot_batches.append((lbl, stamped))
                             if self._store is not None:
                                 self._store.record_success(
                                     sk,
                                     latency_ms=ms,
                                     kind="search",
                                     cost_usd=float(res.get("cost_usd") or cand.backend.cost_per_call()),
-                                    quality_score=measure_result_quality(raw_rows, safe_limit),
+                                    quality_score=measure_result_quality(raw_rows, fetch_limit),
                                 )
                         else:
                             attempted += 1
+                            failed_slots.append(lbl)
                             reasons.append(f"{lbl}: {res.get('error') or 'failed'}")
                             if self._store is not None:
                                 self._store.record_failure(
@@ -602,14 +865,8 @@ class Router:
 
                     if ok_batches and lead_cand is not None:
                         merged = fuse_results(ok_batches) if len(ok_batches) >= 2 else ok_batches[0]
-                        rows = rerank_results(
-                            query,
-                            merged,
-                            mode=reranker_mode,
-                            settings=self._settings,
-                            intent=intent,
-                            limit=safe_limit,
-                        )
+                        rows, blocks = rank_candidates(merged)
+                        self._record_fanout_learning(query, intent, slot_batches, failed_slots, rows)
                         for row in rows:
                             row.setdefault("backend", lead_cand.id)
                             row.setdefault("slot", lead_cand.slot_id or lead_cand.id)
@@ -618,18 +875,7 @@ class Router:
                             row["fallback_used"] = skipped > 0
                             row["elapsed_ms"] = lead_ms
                         self._stamp_decision_meta(rows, decision_meta, lead_cand.slot_id or lead_cand.id)
-                        if self._store is not None:
-                            cached_payload = {
-                                "rows": [_strip_meta(row) for row in rows],
-                                "limit": safe_limit,
-                                "backend": lead_cand.id,
-                                "slot": lead_cand.slot_id or lead_cand.id,
-                                "tier": lead_cand.tier,
-                            }
-                            self._store.cache_put(namespace, key, cached_payload, ttl)
-                            existing_base = self._store.cache_get(namespace, base_key)
-                            if existing_base is None or safe_limit >= int(existing_base.get("limit") or 0):
-                                self._store.cache_put(namespace, base_key, cached_payload, ttl)
+                        cache_ranked(rows, lead_cand, blocks)
                         return {"success": True, "data": {"web": rows}}
             else:
                 start_idx = 0
@@ -660,9 +906,10 @@ class Router:
                 more_candidates=index < last_index,
             )
             attempt_started = self._clock()
-            result = self._call_search(candidate, query, safe_limit, freshness, timeout)
+            result = self._call_search(candidate, query, fetch_limit, freshness, timeout)
             elapsed_ms = round(max(0.0, self._clock() - attempt_started) * 1000, 1)
 
+            self._observe(candidate, intent, result, fetch_limit)
             if result.get("ok"):
                 fallback_used = attempted > 0 or skipped > 0
                 if fallback_used:
@@ -681,14 +928,7 @@ class Router:
                     fallback_used=fallback_used,
                     elapsed_ms=elapsed_ms,
                 )
-                rows = rerank_results(
-                    query,
-                    rows,
-                    mode=reranker_mode,
-                    settings=self._settings,
-                    intent=intent,
-                    limit=safe_limit,
-                )
+                rows, blocks = rank_candidates(rows)
                 self._stamp_decision_meta(rows, decision_meta, label)
                 if self._store is not None:
                     self._store.record_success(
@@ -696,19 +936,9 @@ class Router:
                         latency_ms=elapsed_ms,
                         kind="search",
                         cost_usd=float(result.get("cost_usd") or candidate.backend.cost_per_call()),
-                        quality_score=measure_result_quality(raw_rows, safe_limit),
+                        quality_score=measure_result_quality(raw_rows, fetch_limit),
                     )
-                    cached_payload = {
-                        "rows": [_strip_meta(row) for row in rows],
-                        "limit": safe_limit,
-                        "backend": candidate.id,
-                        "slot": label,
-                        "tier": candidate.tier,
-                    }
-                    self._store.cache_put(namespace, key, cached_payload, ttl)
-                    existing_base = self._store.cache_get(namespace, base_key)
-                    if existing_base is None or safe_limit >= int(existing_base.get("limit") or 0):
-                        self._store.cache_put(namespace, base_key, cached_payload, ttl)
+                cache_ranked(rows, candidate, blocks)
                 return {"success": True, "data": {"web": rows}}
 
             attempted += 1
@@ -769,7 +999,7 @@ class Router:
         a free, keyless, or local one. Falls back silently to *ordered* on failure.
         """
         provider = str(self._settings.get("decision_model_provider") or "off").strip().lower()
-        if provider == "off" or len(ordered) < 2:
+        if provider == "off" or len(ordered) < 2 or self._settings.get("routing_mode") == "custom":
             return ordered, None
 
         # Find the first tier that has >= 2 runnable (non-circuit-blocked) candidates.
@@ -808,6 +1038,63 @@ class Router:
         if not probs:
             return ordered, None
 
+        if quality.enabled(self._settings):
+            intent = detect_intent(query) if query else "general"
+            try:
+                fanout_n = max(1, min(3, int(self._settings.get("search_fanout") or 1)))
+            except (TypeError, ValueError):
+                fanout_n = 1
+            stats_by_slot: dict[str, Mapping[str, Any]] = {}
+            health_by_slot: dict[str, float] = {}
+            for c in runnable_in_tier:
+                sl = c.slot_id or c.id
+                if self._store is not None:
+                    getter = getattr(self._store, "learning_stats", None)
+                    stats_by_slot[sl] = (
+                        getter(sl, intent) if callable(getter) else self._store.retrieval_stats(sl, intent)
+                    )
+                else:
+                    stats_by_slot[sl] = {}
+                sc = self.score_candidate(c, query)
+                # Blend operational health with gentle Gemini provider probability tie-break.
+                h_val = float(sc.get("operational_health", sc["score"]))
+                p_val = float(probs.get(sl, 0.0))
+                health_by_slot[sl] = 0.70 * h_val + 0.30 * p_val
+
+            pair_overlap: dict[tuple[str, str], float] = {}
+            pair_getter = getattr(self._store, "pair_stats", None) if self._store is not None else None
+            if callable(pair_getter):
+                slots_in_tier = [c.slot_id or c.id for c in runnable_in_tier]
+                for i in range(len(slots_in_tier)):
+                    for j in range(i + 1, len(slots_in_tier)):
+                        sa, sb = slots_in_tier[i], slots_in_tier[j]
+                        try:
+                            ps = pair_getter(sa, sb, intent)
+                            if ps and ps.get("co_runs", 0) > 0 and ps.get("avg_overlap") is not None:
+                                key = (sa, sb) if sa <= sb else (sb, sa)
+                                pair_overlap[key] = float(ps["avg_overlap"])
+                        except Exception:
+                            continue
+
+            # Subtract runnable slots already ahead of this tier (e.g. keenable:keyless at index 0)
+            # so exploration always lands on a slot that actually executes instead of getting sliced off.
+            leading_slots = tier_indices[0] if tier_indices else 0
+            remaining_fanout = max(1, fanout_n - leading_slots)
+            selected, roles = quality.select_fanout_slots(
+                runnable_in_tier,
+                fanout=remaining_fanout,
+                stats_by_slot=stats_by_slot,
+                health_by_slot=health_by_slot,
+                pair_overlap=pair_overlap,
+            )
+            selected_ids = {id(c) for c in selected}
+            remainder = [c for c in runnable_in_tier if id(c) not in selected_ids]
+            ranked_tier = selected + remainder
+            updated = list(ordered)
+            for pos, cand in zip(tier_indices, ranked_tier):
+                updated[pos] = cand
+            return updated, {"provider": provider, "probs": probs, "roles": roles}
+
         ranked_tier = sorted(
             runnable_in_tier,
             key=lambda c: -(
@@ -832,6 +1119,11 @@ class Router:
                 probs = decision_meta.get("probs") or {}
                 if winning_slot in probs:
                     row["decision_prob"] = round(float(probs[winning_slot]), 4)
+                roles = decision_meta.get("roles") or {}
+                if roles:
+                    row["selection_roles"] = dict(roles)
+                    if winning_slot in roles:
+                        row["selection_role"] = roles[winning_slot]
             else:
                 reranker = str(row.get("reranker") or "")
                 if reranker.startswith("decision:"):
@@ -903,7 +1195,15 @@ class Router:
         fmt = str(kwargs.get("format") or "")
         items: list[dict[str, Any]] = []
         for url in [str(item) for item in urls]:
-            items.append(self._extract_one(url, fmt))
+            item = self._extract_one(url, fmt)
+            items.append(item)
+            if self._store is not None and quality.enabled(self._settings):
+                try:
+                    success = not item.get("error") and item.get("block_class") == "ok"
+                    body = item.get("raw_content") or item.get("content") or ""
+                    self._store.record_readability(url, success and quality.readable(body))
+                except Exception:
+                    logger.debug("Could not record extraction", exc_info=True)
         return items
 
     def _vendor_extract_fallback(
@@ -1026,6 +1326,11 @@ class Router:
         elapsed_ms = round(max(0.0, self._clock() - started) * 1000, 1)
         if fallback_item is not None:
             item = {**fallback_item, "elapsed_ms": elapsed_ms}
+            if self._store is not None:
+                domain = urlsplit(url).netloc.lower()
+                previous = self._store.domain_memory_get(domain)
+                if previous and previous.get("block_class") in ("js_required", "error"):
+                    self._store.domain_memory_put(domain, "ok", item["stage"])
         else:
             item = {
                 **item,
@@ -1074,6 +1379,18 @@ class Router:
                 namespace, key, {"item": _strip_meta(item)}, ttl
             )
         return item
+
+
+def _domains(rows: Sequence[Mapping[str, Any]]) -> set[str]:
+    domains = set()
+    for row in rows:
+        try:
+            domain = urlsplit(str(row.get("url") or "")).netloc.lower()
+        except ValueError:
+            continue
+        if domain:
+            domains.add(domain)
+    return domains
 
 
 def _strip_meta(row: Mapping[str, Any]) -> dict[str, Any]:

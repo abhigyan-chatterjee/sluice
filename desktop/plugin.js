@@ -64,7 +64,7 @@ const NUMERIC_KEYS_ORDERED = [
   'usage_retention_days'
 ]
 
-const NUMERIC_KEYS = new Set([...NUMERIC_KEYS_ORDERED, 'search_fanout'])
+const NUMERIC_KEYS = new Set([...NUMERIC_KEYS_ORDERED, 'search_fanout', 'reranker_timeout_ms', 'reranker_rrf_weight'])
 
 function humanise(key) {
   const spaced = String(key).replace(/_/g, ' ')
@@ -77,6 +77,16 @@ function ms(value) {
 
 function usd(value) {
   return typeof value === 'number' ? `$${value.toFixed(4)}` : '—'
+}
+
+function pct(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? `${Math.round(value * 100)}%` : '—'
+}
+
+function avgCount(value) {
+  return typeof value === 'number' && Number.isFinite(value)
+    ? String(Math.round(value * 10) / 10)
+    : '—'
 }
 
 function errorText(err) {
@@ -176,8 +186,21 @@ function TopBar({ ctx, status, onRefresh, onProbeAll, probing }) {
     } else if (activeDecisionProvider !== 'off') {
       parts.push(`decision: ${activeDecisionProvider} (fallback)`)
     }
-    if (testResult.reranker) {
-      parts.push(`rerank: ${testResult.reranker}`)
+    const firstRow = (testResult.rows || [])[0] || {}
+    const rerankerUsed = testResult.reranker || firstRow.reranker
+    const rerankerRequested = testResult.reranker_requested || firstRow.reranker_requested
+    const rerankerFallbackReason =
+      testResult.reranker_fallback_reason || firstRow.reranker_fallback_reason
+    const rankMs = testResult.reranker_elapsed_ms ?? firstRow.reranker_elapsed_ms
+    if (rerankerUsed) {
+      const timing = Number.isFinite(rankMs) ? ` (${rankMs} ms)` : ''
+      parts.push(`rerank: ${rerankerUsed}${timing}`)
+    }
+    if (rerankerRequested && rerankerRequested !== rerankerUsed) {
+      parts.push(`requested: ${rerankerRequested}`)
+    }
+    if (rerankerFallbackReason) {
+      parts.push(`fallback: ${rerankerFallbackReason}`)
     }
     return parts.join(' · ')
   }
@@ -488,6 +511,184 @@ function RoutingTable({ ctx, status, onChanged }) {
             className: 'rounded-md border border-(--ui-stroke-secondary) px-3 py-3 text-xs text-(--ui-text-tertiary)',
             children: 'No active search providers. Enable a provider or add an API key below.'
           })
+    ]
+  })
+}
+
+function ComplementaritySection({ status }) {
+  const complementarity = (status.data && status.data.complementarity) || {}
+  const providers = (Array.isArray(complementarity.providers) ? complementarity.providers : []).filter(
+    (item) => item && typeof item === 'object'
+  )
+  const pairs = (Array.isArray(complementarity.pairs) ? complementarity.pairs : []).filter(
+    (item) => item && typeof item === 'object'
+  )
+  const recommended = (Array.isArray(complementarity.recommended_combos)
+    ? complementarity.recommended_combos
+    : []
+  ).filter((item) => item && typeof item === 'object')
+  const combos = recommended.length ? recommended : pairs.slice(0, 5)
+
+  const headerCell = (children, right) =>
+    jsx('th', {
+      className: `py-1.5 ${right ? 'text-right' : 'text-left'} font-medium`,
+      children
+    })
+  const valueCell = (children, right) =>
+    jsx('td', {
+      className: `py-1.5 tabular-nums text-(--ui-text-secondary) ${right ? 'text-right' : ''}`,
+      children
+    })
+
+  return jsxs('section', {
+    className: 'flex flex-col gap-3',
+    children: [
+      jsxs('div', {
+        className: 'flex flex-wrap items-center gap-2',
+        children: [
+          jsx('h2', {
+            className: 'text-xs font-medium text-(--ui-text-secondary)',
+            children: 'Provider complementarity & learning'
+          }),
+          jsx('span', {
+            className: 'text-[11px] text-(--ui-text-tertiary)',
+            children: 'Learned result quality — separate from operational health above'
+          })
+        ]
+      }),
+      jsxs('div', {
+        className: 'flex flex-col gap-1.5',
+        children: [
+          jsx('h3', {
+            className: 'text-[11px] font-medium text-(--ui-text-tertiary)',
+            children: 'Recommended combinations'
+          }),
+          combos.length
+            ? jsx('div', {
+                className:
+                  'overflow-x-auto rounded-md border border-(--ui-stroke-secondary)',
+                children: jsxs('table', {
+                  className: 'w-full border-collapse text-xs',
+                  children: [
+                    jsx('thead', {
+                      children: jsxs('tr', {
+                        className:
+                          'border-b border-(--ui-stroke-secondary) bg-(--ui-surface-inset) text-[11px] text-(--ui-text-tertiary)',
+                        children: [
+                          headerCell('Pair', false),
+                          headerCell('Intent', false),
+                          headerCell('Combined quality', true),
+                          headerCell('Complementarity', true),
+                          headerCell('Co-runs', true)
+                        ]
+                      })
+                    }),
+                    jsx('tbody', {
+                      children: combos.map((pair, idx) =>
+                        jsxs(
+                          'tr',
+                          {
+                            className:
+                              'border-b border-(--ui-stroke-secondary)/50 last:border-b-0',
+                            children: [
+                              jsx('td', {
+                                className:
+                                  'py-1.5 font-medium text-(--ui-text-primary)',
+                                children: `${pair.slot_a || '—'} + ${pair.slot_b || '—'}`
+                              }),
+                              valueCell(pair.intent || '—', false),
+                              valueCell(pct(pair.avg_combined_quality), true),
+                              valueCell(pct(pair.complementarity), true),
+                              valueCell(
+                                typeof pair.co_runs === 'number' ? String(pair.co_runs) : '—',
+                                true
+                              )
+                            ]
+                          },
+                          `${pair.slot_a || 'a'}:${pair.slot_b || 'b'}:${pair.intent || 'general'}:${idx}`
+                        )
+                      )
+                    })
+                  ]
+                })
+              })
+            : jsx('div', {
+                className:
+                  'rounded-md border border-(--ui-stroke-secondary) px-3 py-3 text-xs text-(--ui-text-tertiary)',
+                children:
+                  'No fan-out comparisons recorded yet. Run searches with fan-out enabled to learn which providers complement each other.'
+              })
+        ]
+      }),
+      jsxs('div', {
+        className: 'flex flex-col gap-1.5',
+        children: [
+          jsx('h3', {
+            className: 'text-[11px] font-medium text-(--ui-text-tertiary)',
+            children: 'Per-provider learning quality'
+          }),
+          providers.length
+            ? jsx('div', {
+                className:
+                  'overflow-x-auto rounded-md border border-(--ui-stroke-secondary)',
+                children: jsxs('table', {
+                  className: 'w-full border-collapse text-xs',
+                  children: [
+                    jsx('thead', {
+                      children: jsxs('tr', {
+                        className:
+                          'border-b border-(--ui-stroke-secondary) bg-(--ui-surface-inset) text-[11px] text-(--ui-text-tertiary)',
+                        children: [
+                          headerCell('Provider', false),
+                          headerCell('Relevance', true),
+                          headerCell('Authority', true),
+                          headerCell('Completeness', true),
+                          headerCell('Unique URLs', true),
+                          headerCell('Overlap', true),
+                          headerCell('Top-K %', true),
+                          headerCell('Readability', true),
+                          headerCell('Quality Score', true)
+                        ]
+                      })
+                    }),
+                    jsx('tbody', {
+                      children: providers.map((provider, idx) =>
+                        jsxs(
+                          'tr',
+                          {
+                            className:
+                              'border-b border-(--ui-stroke-secondary)/50 last:border-b-0',
+                            children: [
+                              jsx('td', {
+                                className:
+                                  'py-1.5 font-medium text-(--ui-text-primary)',
+                                children: provider.slot || '—'
+                              }),
+                              valueCell(pct(provider.avg_relevance), true),
+                              valueCell(pct(provider.avg_authority), true),
+                              valueCell(pct(provider.avg_completeness), true),
+                              valueCell(avgCount(provider.avg_unique_urls), true),
+                              valueCell(pct(provider.avg_overlap), true),
+                              valueCell(pct(provider.avg_top_k_contrib), true),
+                              valueCell(pct(provider.readability_rate), true),
+                              valueCell(pct(provider.quality_score), true)
+                            ]
+                          },
+                          provider.slot || `provider-${idx}`
+                        )
+                      )
+                    })
+                  ]
+                })
+              })
+            : jsx('div', {
+                className:
+                  'rounded-md border border-(--ui-stroke-secondary) px-3 py-3 text-xs text-(--ui-text-tertiary)',
+                children:
+                  'No per-provider learning data yet. Learned quality appears after providers return scored results.'
+              })
+        ]
+      })
     ]
   })
 }
@@ -1265,6 +1466,7 @@ function SluicePage({ ctx }) {
             })
           : null,
         jsx(RoutingTable, { ctx, status, onChanged: status.refresh }),
+        jsx(ComplementaritySection, { status }),
         jsx(ProvidersSection, { ctx, status, onChanged: status.refresh }),
         jsx(SystemDrawer, { ctx, status, onChanged: status.refresh })
       ]
@@ -1558,6 +1760,12 @@ function SettingsPage({ ctx }) {
               checked: Boolean(values.adaptive_routing),
               onChange: (on) => setDraft((prev) => ({ ...prev, adaptive_routing: on }))
             }),
+            jsx(SettingSwitch, {
+              label: meta('quality_routing').label,
+              description: meta('quality_routing').description,
+              checked: values.quality_routing !== false,
+              onChange: (on) => setDraft((prev) => ({ ...prev, quality_routing: on }))
+            }),
             jsx(SelectField, {
               label: meta('decision_model_provider').label,
               value: values.decision_model_provider || 'off',
@@ -1565,7 +1773,7 @@ function SettingsPage({ ctx }) {
               hint: meta('decision_model_provider').description,
               options: [
                 { value: 'off', label: 'off (local adaptive scorer only)' },
-                { value: 'gemini', label: 'gemini (gemini-decision-1)' },
+                { value: 'gemini', label: 'gemini (gemini-decision-2)' },
                 { value: 'openai', label: 'openai (gpt-6-luna)' },
                 { value: 'typesafe', label: 'typesafe (Jev /v1/systemone)' },
                 { value: 'llamacpp', label: 'llamacpp (local /v1/systemone)' }
@@ -1577,7 +1785,7 @@ function SettingsPage({ ctx }) {
                   value: values.decision_model || '',
                   placeholder:
                     values.decision_model_provider === 'gemini'
-                      ? 'gemini-decision-1'
+                      ? 'gemini-decision-2'
                       : values.decision_model_provider === 'openai'
                         ? 'gpt-6-luna'
                         : values.decision_model_provider === 'typesafe'
@@ -1605,16 +1813,67 @@ function SettingsPage({ ctx }) {
               onChange: setValue('reranker_mode'),
               hint: meta('reranker_mode').description,
               options: [
-                { value: 'local', label: 'local (zero-latency BM25/RRF)' },
-                { value: 'decision', label: 'decision (use active ML decision model)' },
+                { value: 'local', label: 'local (lexical BM25/RRF only)' },
+                { value: 'decision', label: 'decision (pointwise ML decision model)' },
                 { value: 'llamacpp', label: 'llamacpp (local cross-encoder GGUF)' },
                 { value: 'off', label: 'off (raw provider order)' },
-                { value: 'gemini', label: 'gemini (Gemini API listwise)' },
+                { value: 'gemini', label: 'gemini (Gemini Flash, authority-aware)' },
+                { value: 'gemini_choice', label: 'gemini_choice (Gemini Decisions document choice)' },
                 { value: 'cohere', label: 'cohere (Cohere Rerank API)' },
                 { value: 'jina', label: 'jina (Jina Rerank API)' },
                 { value: 'ollama', label: 'ollama (local Ollama model)' }
               ]
             }),
+            values.reranker_mode &&
+            values.reranker_mode !== 'local' &&
+            values.reranker_mode !== 'off'
+              ? jsx(Field, {
+                  label: meta('reranker_timeout_ms').label,
+                  value: String(values.reranker_timeout_ms ?? 1500),
+                  placeholder: '1500',
+                  onChange: setValue('reranker_timeout_ms'),
+                  hint: meta('reranker_timeout_ms').description
+                })
+              : null,
+            values.reranker_mode &&
+            values.reranker_mode !== 'local' &&
+            values.reranker_mode !== 'off'
+              ? jsx(SelectField, {
+                  label: meta('reranker_fallback').label,
+                  value: values.reranker_fallback || 'rrf',
+                  onChange: setValue('reranker_fallback'),
+                  hint: meta('reranker_fallback').description,
+                  options: [
+                    { value: 'rrf', label: 'rrf (reciprocal rank fusion)' },
+                    { value: 'local', label: 'local (lexical BM25/RRF)' }
+                  ]
+                })
+              : null,
+            values.reranker_mode === 'gemini_choice'
+              ? jsx(Field, {
+                  label: meta('reranker_rrf_weight').label,
+                  value: String(values.reranker_rrf_weight ?? 25),
+                  placeholder: '25',
+                  onChange: setValue('reranker_rrf_weight'),
+                  hint: meta('reranker_rrf_weight').description
+                })
+              : null,
+            values.reranker_mode === 'gemini' || values.reranker_mode === 'gemini_choice'
+              ? jsx(SettingSwitch, {
+                  label: meta('reranker_history').label,
+                  description: meta('reranker_history').description,
+                  checked: values.reranker_history !== false,
+                  onChange: (on) => setDraft((prev) => ({ ...prev, reranker_history: on }))
+                })
+              : null,
+            values.reranker_mode === 'gemini' || values.reranker_mode === 'gemini_choice'
+              ? jsx(SettingSwitch, {
+                  label: meta('extraction_probe').label,
+                  description: meta('extraction_probe').description,
+                  checked: values.extraction_probe === true,
+                  onChange: (on) => setDraft((prev) => ({ ...prev, extraction_probe: on }))
+                })
+              : null,
             jsx(SelectField, {
               label: meta('search_fanout').label,
               value: String(values.search_fanout ?? 1),
@@ -1671,6 +1930,7 @@ function SettingsPage({ ctx }) {
             values.reranker_mode &&
             values.reranker_mode !== 'local' &&
             values.reranker_mode !== 'decision' &&
+            values.reranker_mode !== 'gemini_choice' &&
             values.reranker_mode !== 'off' &&
             values.reranker_mode !== 'llamacpp'
               ? jsx(Field, {

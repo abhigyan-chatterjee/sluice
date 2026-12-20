@@ -129,6 +129,56 @@ def router_with(*backends: FakeBackend, store=None, clock=None, **overrides) -> 
 # ── tier order and candidate selection ───────────────────────────────────────────
 
 
+def test_quality_routing_respects_tiers_intent_and_custom_order(store, monkeypatch):
+    vendors = [FakeBackend(name, 'paid') for name in ('brave', 'deepseek', 'parallel')]
+    vendors.append(FakeBackend('keenable', 'keyless'))
+    # Seed empirical learning so parallel outranks deepseek without hardcoded priors.
+    for _ in range(10):
+        store.record_provider_outcome('parallel', 'general', relevance=0.92, authority=0.90,
+                                      completeness=0.90, top_k_contrib=0.80, ok=True)
+        store.record_provider_outcome('brave', 'general', relevance=0.90, authority=0.88,
+                                      completeness=0.88, top_k_contrib=0.75, ok=True)
+        store.record_provider_outcome('deepseek', 'general', relevance=0.20, authority=0.25,
+                                      completeness=0.25, top_k_contrib=0.10, ok=True)
+    router = router_with(*vendors, store=store, search_fanout=3, quality_routing=True)
+    result = router.search('capital of Mongolia')
+    assert result['success']
+    # Keyless tier stays first, followed by empirically stronger paid providers.
+    assert [v.spec.id for v in vendors if v.calls] == ['brave', 'parallel', 'keenable']
+    assert store.retrieval_stats('brave', 'general')['calls'] == 1
+    assert store.retrieval_stats('brave', 'news')['calls'] == 0
+    # Fan-out learning records pairwise complementarity.
+    ps = store.pair_stats('brave', 'parallel', 'general')
+    assert ps['co_runs'] >= 1
+    monkeypatch.setattr(router, '_extract_one', lambda u, fmt: dict(block_class='ok', content='word '*80))
+    router.extract(['https://brave/1'])
+    assert store.retrieval_stats('brave', 'general')['readable'] == 1
+    custom = router_with(*vendors, routing_mode='custom', routing_order='deepseek,parallel',
+                         decision_model_provider='gemini')
+    monkeypatch.setattr('sluice.router.decide_provider_probabilities', lambda *a, **kw: pytest.fail('custom order'))
+    assert custom.search('custom')['data']['web'][0]['backend'] == 'deepseek'
+
+
+def test_probe_only_on_success_and_separate_cache(store, monkeypatch):
+    provider = FakeBackend('brave', 'paid', results=[{'url':'https://a'}, {'url':'https://b'}])
+    original = provider.search
+    def limited(query, limit, **kwargs):
+        result = original(query, limit, **kwargs)
+        result['results'] = result['results'][:limit]
+        return result
+    monkeypatch.setattr(provider, 'search', limited)
+    router = router_with(provider, store=store, reranker_mode='gemini_choice', extraction_probe=False)
+    def ranked(query, pool, **kwargs):
+        return [dict(row, reranker='gemini_choice') for row in pool[:kwargs['limit']]]
+    monkeypatch.setattr('sluice.router.rerank_results', ranked)
+    monkeypatch.setattr('sluice.quality._probe', lambda u, deadline: 'blocked' if u.endswith('a') else 'readable')
+    assert router.search('probe', 1)['data']['web'][0]['url'] == 'https://a'
+    router._settings['extraction_probe'] = True
+    hits = router.search('probe', 1)['data']['web']
+    assert len(hits) == 1 and hits[0]['url'] == 'https://b' and not hits[0]['cached']
+    assert router.search('probe', 1)['data']['web'][0]['cached']
+
+
 def test_a_free_backend_beats_a_paid_one():
     free = FakeBackend("freeone", "free")
     paid = FakeBackend("paidone", "paid")
@@ -157,7 +207,8 @@ def test_tier_order_setting_is_honoured():
 def test_query_classification_prefers_a_matching_vendor_inside_the_tier():
     news = FakeBackend("brave", "free")
     docs = FakeBackend("exa", "free")
-    router = router_with(news, docs)
+    # Static non-adaptive preferred-for table still breaks ties when adaptive routing is off.
+    router = router_with(news, docs, adaptive_routing=False)
     assert [c.id for c in router.candidates("search", "latest news on the election")] == [
         "brave",
         "exa",
@@ -343,7 +394,8 @@ def test_a_backend_that_eats_its_whole_window_cannot_starve_the_next():
         id="ddgs", label="ddgs", tiers=("keyless",), search=True, extract=False, budget_ms=8000
     )
     fresh = FakeBackend("keenable", "keyless", clock=clock)
-    router = router_with(greedy, fresh, clock=clock)
+    # Pin the greedy backend first regardless of changing adaptive priors.
+    router = router_with(greedy, fresh, clock=clock, routing_mode="custom", routing_order="ddgs,keenable")
 
     result = router.search("postgres vacuum full z3")
 
@@ -926,7 +978,9 @@ def test_vendor_extract_fallback_runs_on_js_required_and_error_when_enabled(stor
     monkeypatch.setattr("sluice.router.BACKEND_MODULES", ("exa",))
     monkeypatch.setattr("sluice.router.make_backend", lambda vendor, s: backend)
 
+    store.domain_memory_put("example.com", "js_required", None)
     items = router.extract(["https://example.com/spa"])
+    assert store.domain_memory_get("example.com")["stage_that_worked"] == "vendor:exa"
     assert items[0]["block_class"] == "ok"
     assert items[0]["stage"] == "vendor:exa"
     assert items[0]["backend"] == "exa"
@@ -1083,3 +1137,61 @@ def test_ml_decision_model_reorders_within_tier_and_respects_tier_order(monkeypa
     monkeypatch.setattr("sluice.router.decide_provider_probabilities", lambda *a, **kw: None)
     fb = router_with(free_a, free_b, paid_c, decision_model_provider="gemini").search("conceptual query")
     assert fb["success"] is True
+
+
+@pytest.mark.parametrize("fanout", [1, 2])
+def test_rank_history_cache_and_source_provenance(monkeypatch, store, fanout):
+    import httpx
+
+    a = {"url": "https://a.example/1", "title": "First", "description": "alpha"}
+    b = {"url": "https://b.example/2", "title": "Second", "description": "beta"}
+    backends = [FakeBackend("a", "free", results=[a, b] if fanout == 1 else [a])]
+    if fanout == 2:
+        backends.append(FakeBackend("b", "free", results=[b]))
+    settings = dict(search_fanout=fanout, reranker_mode="gemini_choice", GEMINI_API_KEY="g")
+    responses = []
+
+    def post(req):
+        responses.append(req)
+        if len(responses) == 1:
+            return httpx.Response(503)
+        answer = {"choice": "r1", "probabilities": {"r0": 0.48, "r1": 0.52}}
+        return httpx.Response(200, json={"answers": {"best": answer}})
+
+    monkeypatch.setattr("sluice.backends._http.new_client", lambda t: httpx.Client(transport=httpx.MockTransport(post)))
+    router = router_with(*backends, store=store, **settings)
+
+    def search():
+        return router.search("lookup", limit=2)["data"]["web"]
+
+    failure = search()[0]
+    assert failure["reranker_fallback_reason"] == "http_503"
+    assert failure["reranker"] == ("provider" if fanout == 1 else "rrf")
+    assert not failure["fallback_used"]
+    ok = search()
+    assert ok[0]["url"] == b["url"] and not ok[0]["cached"]
+    cached = search()
+    assert cached[0]["cached"] and cached[0]["reranker_elapsed_ms"] == 0
+    assert [r["backend"] for r in cached] == [r["backend"] for r in ok]
+    assert len(responses) == 2
+    store.domain_memory_put("b.example", "challenge", None)
+    blocked = search()
+    assert blocked[0]["url"] == a["url"] and blocked[1]["reranker_history_penalty"] > 0
+    assert search()[0]["cached"]
+    store.domain_memory_put("b.example", "challenge", "chromium")
+    assert search()[0]["url"] == b["url"]
+    settings["reranker_rrf_weight"] = 50
+    router = router_with(*backends, store=store, **settings)
+    assert not search()[0]["cached"]
+    assert len(responses) == 5
+
+
+def test_no_remote_ranking_if_search_budget_exhausted(store):
+    clock = FakeClock()
+    backend = FakeBackend("a", "free", clock=clock, delay=9.0, results=[
+        {"url": "https://a.example/1"}, {"url": "https://a.example/2"},
+    ])
+    router = router_with(backend, store=store, clock=clock, reranker_mode="gemini_choice", total_budget_ms=8000)
+    result = router.search("lookup")["data"]["web"]
+    assert result[0]["reranker_fallback_reason"] == "budget_exhausted"
+    assert not store.cache_count()

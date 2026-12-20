@@ -489,3 +489,58 @@ def test_domain_matches_and_policy_reason():
         domain_policy_reason("https://gist.github.com/x", {"allowed_domains": "*.github.com", "blocked_domains": "gist.github.com"})
         or ""
     )
+
+
+def test_reranker_settings_are_normalized_on_load():
+    from sluice.config import RERANKER_MODES, gemini_choice_model
+
+    assert "gemini_choice" in RERANKER_MODES
+    assert "decision" in RERANKER_MODES
+    assert DEFAULTS["reranker_mode"] == "local"
+
+    loaded = load_settings(
+        FakeContext(
+            {
+                "reranker_mode": "Gemini_Choice",
+                "reranker_timeout_ms": 50,
+                "reranker_fallback": "LOCAL",
+                "reranker_rrf_weight": 250,
+                "reranker_history": "off",
+            }
+        )
+    )
+    assert loaded["reranker_mode"] == "gemini_choice"
+    assert loaded["reranker_timeout_ms"] == 100
+    assert loaded["reranker_fallback"] == "local"
+    assert loaded["reranker_rrf_weight"] == 100
+    assert loaded["reranker_history"] is False
+
+    loaded = load_settings(
+        FakeContext(
+            {
+                "reranker_mode": "bogus",
+                "reranker_timeout_ms": "nope",
+                "reranker_fallback": "bm25",
+                "reranker_rrf_weight": True,
+                "reranker_history": "maybe",
+            }
+        )
+    )
+    assert loaded["reranker_mode"] == "local"
+    assert loaded["reranker_timeout_ms"] == 1500
+    assert loaded["reranker_fallback"] == "rrf"
+    assert loaded["reranker_rrf_weight"] == 25
+    assert loaded["reranker_history"] is True
+
+    # decision_model is reused for gemini_choice only under a Gemini decision provider.
+    assert gemini_choice_model({"decision_model_provider": "gemini", "decision_model": "custom-1"}) == "custom-1"
+    assert gemini_choice_model({"decision_model_provider": "gemini", "decision_model": ""}) == "gemini-decision-2"
+    assert gemini_choice_model({"decision_model_provider": "openai", "decision_model": "gpt-6-luna"}) == "gemini-decision-2"
+    assert gemini_choice_model({"decision_model_provider": "off", "decision_model": "custom-1"}) == "gemini-decision-2"
+    assert gemini_choice_model({}) == "gemini-decision-2"
+
+
+def test_default_gemini_decision_model_is_decision_2():
+    from sluice.config import DEFAULT_DECISION_MODELS
+
+    assert DEFAULT_DECISION_MODELS["gemini"] == "gemini-decision-2"

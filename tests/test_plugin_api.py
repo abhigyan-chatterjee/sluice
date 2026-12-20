@@ -130,6 +130,131 @@ def test_status_uses_the_shared_store(env):
     assert api.store(env["settings"]) is api.store(env["settings"])
 
 
+def _fake_complementarity(slot: str, *, slot_b: str = "exa:keyless") -> dict:
+    pair = {
+        "slot_a": slot,
+        "slot_b": slot_b,
+        "intent": "general",
+        "co_runs": 3,
+        "avg_overlap": 0.2,
+        "complementarity": 0.7,
+        "avg_combined_quality": 0.85,
+        "unique_a": 5,
+        "unique_b": 2,
+        "score": 0.9,
+    }
+    return {
+        "providers": [
+            {
+                "slot": slot,
+                "calls": 4,
+                "ok_calls": 4,
+                "avg_relevance": 0.8,
+                "avg_authority": 0.75,
+                "avg_completeness": 0.7,
+                "avg_unique_urls": 6.5,
+                "avg_unique_auth_domains": 4.0,
+                "avg_overlap": 0.2,
+                "avg_top_k_contrib": 0.6,
+                "readability_rate": 0.5,
+                "quality_score": 0.82,
+                "reads": 2,
+                "readable": 1,
+            }
+        ],
+        "pairs": [pair],
+        "recommended_combos": [pair],
+    }
+
+
+def test_status_includes_complementarity_when_store_provides_it(env, monkeypatch):
+    baseline = api.status_payload(
+        settings=env["settings"], state=env["store"], detection=_detection()
+    )
+    slot = baseline["routing"]["effective"][0]["slot_id"]
+    fake = _fake_complementarity(slot)
+    monkeypatch.setattr(
+        env["store"], "complementarity_summary", lambda: fake, raising=False
+    )
+
+    payload = api.status_payload(
+        settings=env["settings"], state=env["store"], detection=_detection()
+    )
+
+    assert payload["ok"] is True
+    assert set(payload["complementarity"]) == {"providers", "pairs", "recommended_combos"}
+    assert payload["complementarity"]["providers"] == fake["providers"]
+    assert payload["complementarity"]["pairs"] == fake["pairs"]
+    assert payload["complementarity"]["recommended_combos"] == fake["recommended_combos"]
+
+
+def test_status_complementarity_falls_back_when_store_lacks_the_method(env, monkeypatch):
+    monkeypatch.setattr(env["store"], "complementarity_summary", None, raising=False)
+
+    payload = api.status_payload(
+        settings=env["settings"], state=env["store"], detection=_detection()
+    )
+
+    assert payload["ok"] is True
+    assert payload["complementarity"] == {
+        "providers": [],
+        "pairs": [],
+        "recommended_combos": [],
+    }
+    assert payload["routing"]["effective"], "status must still route without learning data"
+    assert all(row["learning_quality"] is None for row in payload["routing"]["effective"])
+
+
+def test_status_complementarity_falls_back_when_the_store_method_raises(env, monkeypatch):
+    def boom():
+        raise RuntimeError("complementarity unavailable")
+
+    monkeypatch.setattr(env["store"], "complementarity_summary", boom, raising=False)
+
+    payload = api.status_payload(
+        settings=env["settings"], state=env["store"], detection=_detection()
+    )
+
+    assert payload["ok"] is True
+    assert payload["complementarity"] == {
+        "providers": [],
+        "pairs": [],
+        "recommended_combos": [],
+    }
+
+
+def test_effective_routing_learning_quality_is_distinct_from_health(env, monkeypatch):
+    baseline = api.status_payload(
+        settings=env["settings"], state=env["store"], detection=_detection()
+    )
+    effective = baseline["routing"]["effective"]
+    first, second = effective[0], effective[1]
+    fake = _fake_complementarity(first["slot_id"], slot_b=second["slot_id"])
+    # A vendor-keyed provider entry must also match its effective slot.
+    vendor_provider = {**fake["providers"][0], "slot": second["vendor"], "quality_score": 0.55}
+    fake["providers"].append(vendor_provider)
+    monkeypatch.setattr(
+        env["store"], "complementarity_summary", lambda: fake, raising=False
+    )
+
+    payload = api.status_payload(
+        settings=env["settings"], state=env["store"], detection=_detection()
+    )
+    by_slot = {row["slot_id"]: row for row in payload["routing"]["effective"]}
+
+    assert by_slot[first["slot_id"]]["learning_quality"] == 0.82
+    assert by_slot[second["slot_id"]]["learning_quality"] == 0.55
+    for row in payload["routing"]["effective"]:
+        assert "health" in row and "learning_quality" in row
+        assert isinstance(row["health"], str)
+        assert row["learning_quality"] != row["health"]
+    assert all(
+        row["learning_quality"] is None
+        for row in payload["routing"]["effective"]
+        if row["slot_id"] not in {first["slot_id"], second["slot_id"]}
+    )
+
+
 # ── probe ──────────────────────────────────────────────────────────────────────
 
 
@@ -857,3 +982,90 @@ def test_decision_and_llamacpp_settings_validation_and_route(env):
 
     bad_kind = api.llamacpp_action_payload("invalid", action="start", settings=env["settings"])
     assert bad_kind["ok"] is False
+
+
+def test_gemini_choice_and_new_reranker_settings_validation(env):
+    written: list[dict] = []
+
+    def writer(values):
+        written.append(dict(values))
+        return list(values)
+
+    # The shipped default stays local; the new mode and bounds are accepted.
+    assert DEFAULTS["reranker_mode"] == "local"
+    assert DEFAULTS["reranker_timeout_ms"] == 1500
+    assert DEFAULTS["reranker_fallback"] == "rrf"
+    assert DEFAULTS["reranker_rrf_weight"] == 25
+    assert DEFAULTS["reranker_history"] is True
+    for values in (
+        {"reranker_mode": "gemini_choice"},
+        {"reranker_timeout_ms": 100},
+        {"reranker_timeout_ms": 10000},
+        {"reranker_fallback": "rrf"},
+        {"reranker_fallback": "local"},
+        {"reranker_rrf_weight": 0},
+        {"reranker_rrf_weight": 100},
+        {"reranker_history": True},
+        {"reranker_history": False},
+    ):
+        written.clear()
+        result = api.save_settings_payload(values, writer=writer)
+        assert result["ok"] is True, (values, result)
+        assert written == [values]
+
+    for values in (
+        {"reranker_mode": "gemini-choice"},
+        {"reranker_timeout_ms": 99},
+        {"reranker_timeout_ms": 10001},
+        {"reranker_timeout_ms": "1500"},
+        {"reranker_timeout_ms": True},
+        {"reranker_fallback": "bm25"},
+        {"reranker_fallback": 1},
+        {"reranker_rrf_weight": -1},
+        {"reranker_rrf_weight": 101},
+        {"reranker_rrf_weight": 25.0},
+        {"reranker_history": "true"},
+        {"reranker_history": 1},
+    ):
+        written.clear()
+        result = api.save_settings_payload(values, writer=writer)
+        assert result["ok"] is False, (values, result)
+        assert written == [], f"refused values must not reach the writer: {values}"
+
+    payload = api.settings_payload(settings=env["settings"])
+    for key in ("reranker_timeout_ms", "reranker_fallback", "reranker_rrf_weight", "reranker_history"):
+        assert key in payload["editable"], key
+        assert payload["values"][key] == DEFAULTS[key], key
+        assert payload["schema"][key]["label"].strip(), key
+        assert payload["schema"][key]["description"].strip(), key
+
+
+def test_test_payload_exposes_row_reranker_fields(env, monkeypatch):
+    class FakeRouter:
+        def __init__(self, store=None, settings=None):
+            pass
+
+        def search(self, query, limit=5):
+            return {
+                "success": True,
+                "data": {
+                    "web": [
+                        {
+                            "backend": "ddgs",
+                            "tier": "keyless",
+                            "elapsed_ms": 3.0,
+                            "reranker": "local",
+                            "reranker_requested": "gemini_choice",
+                            "reranker_fallback_reason": "timeout",
+                            "reranker_elapsed_ms": 1500,
+                        }
+                    ]
+                },
+            }
+
+    monkeypatch.setattr(api, "Router", FakeRouter)
+    result = api.test_payload("q", settings=env["settings"], state=env["store"])
+    assert result["reranker"] == "local"
+    assert result["reranker_requested"] == "gemini_choice"
+    assert result["reranker_fallback_reason"] == "timeout"
+    assert result["reranker_elapsed_ms"] == 1500

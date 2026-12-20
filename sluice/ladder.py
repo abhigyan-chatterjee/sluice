@@ -21,6 +21,8 @@ the final stage ride as one short line at the top of ``content`` instead of in `
 from __future__ import annotations
 
 import re
+import shutil
+import subprocess
 import time
 from dataclasses import dataclass, field
 from html import unescape
@@ -55,8 +57,10 @@ STAGES: tuple[str, ...] = ("http", "chromium", "camofox")
 
 CHROMIUM_TIMEOUT_SECONDS = 15
 ROBOTS_TTL_SECONDS = 86400  # PLAN.md:99
-HTTP_TIMEOUT_SECONDS = 30.0
+HTTP_TIMEOUT_SECONDS = 20.0
 RETRY_AFTER_CAP_SECONDS = 5.0
+PDF_MAX_BYTES = 25 * 1024 * 1024
+PDF_TIMEOUT_SECONDS = 8.0
 USER_AGENT = "Sluice/1.0"
 PROVENANCE_PREFIX = "[sluice: stage={stage} status={block_class}]"
 
@@ -180,13 +184,20 @@ def _has_challenge_marker(status: int, head: Mapping[str, str], lowered_body: st
 
 
 def _looks_like_js_shell(lowered_body: str, size: int) -> bool:
-    if any(hint in lowered_body for hint in _JS_HINTS):
-        return True
+    # Strip script/style/noscript first so harmless <noscript> UI banners inside full
+    # static HTML articles (e.g. medlineplus.gov) never trigger a false js_required.
     visible = re.sub(
-        r"<script.*?</script>|<style.*?</style>|<[^>]+>", " ", lowered_body, flags=re.DOTALL
+        r"<(script|style|noscript|template)\b.*?</\1>|<[^>]+>",
+        " ",
+        lowered_body,
+        flags=re.DOTALL,
     )
-    # A near-empty HTML document with no readable text is a shell, not a page.
-    return size < 600 and len(visible.split()) < 8
+    words = visible.split()
+    if len(words) < 8 and size < 600:
+        return True
+    if any(hint in lowered_body for hint in _JS_HINTS):
+        return len(words) < 80
+    return False
 
 
 # ── policy stage ──────────────────────────────────────────────────────────────────
@@ -560,6 +571,99 @@ class StageOutcome:
         }
 
 
+def _curl_cffi_attempt(
+    url: str, *, timeout: float, prefer_markdown: bool = True
+) -> StageOutcome | None:
+    """Optional TLS-impersonating HTTP fetch via ``curl_cffi`` (no JS, SSRF-guarded).
+
+    Returns ``None`` when ``curl_cffi`` is not installed so callers keep the primary
+    ``httpx`` outcome unchanged. Manually validates every redirect hop against
+    ``_is_public_http_target`` and refuses policy-blocked responses.
+    """
+    try:
+        from curl_cffi import requests as cffi_requests
+    except ImportError:
+        return None
+
+    accept = (
+        "text/markdown, text/html;q=0.9, application/xhtml+xml;q=0.9, application/xml;q=0.8, */*;q=0.7"
+        if prefer_markdown
+        else "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+    )
+    current = url
+    headers_req = {"Accept": accept, "Accept-Language": f"{host_locale()},en;q=0.8"}
+    try:
+        for _ in range(6):
+            if not _is_public_http_target(current):
+                return StageOutcome(
+                    stage="http",
+                    block_class="error",
+                    url=current,
+                    error=f"redirect to non-public URL blocked by SSRF guard: {current}",
+                    signals=["http:curl_cffi"],
+                )
+            response = cffi_requests.get(
+                current,
+                headers=headers_req,
+                impersonate="chrome",
+                timeout=timeout,
+                allow_redirects=False,
+            )
+            status = int(getattr(response, "status_code", 0) or 0)
+            resp_headers = {str(k).lower(): str(v) for k, v in (response.headers or {}).items()}
+            if status in (301, 302, 303, 307, 308):
+                loc = resp_headers.get("location", "").strip()
+                if not loc:
+                    break
+                current = urljoin(current, loc)
+                continue
+            body = response.content or b""
+            content_type = resp_headers.get("content-type", "")
+            block_class = classify(status, resp_headers, body, content_type)
+            sig = list(signals(resp_headers, body))
+            sig.append("http:curl_cffi")
+            outcome = StageOutcome(
+                stage="http",
+                block_class=block_class,
+                status=status,
+                url=str(getattr(response, "url", "") or current),
+                http_headers=resp_headers,
+                signals=sig,
+            )
+            if block_class == "ok":
+                lowered_ctype = content_type.split(";", 1)[0].strip().lower()
+                if lowered_ctype == "application/pdf" or body.startswith(b"%PDF-"):
+                    pdf_text = _extract_pdf_text(body)
+                    if pdf_text:
+                        outcome.content = pdf_text
+                        outcome.signals.append("pdf:pdftotext")
+                    else:
+                        outcome.block_class = "error"
+                        outcome.error = "PDF extraction unavailable or returned no readable text"
+                elif any(
+                    lowered_ctype == token or lowered_ctype.startswith(token)
+                    for token in _PASSTHROUGH_CONTENT_TYPES
+                ):
+                    text = (response.text or "").strip()
+                    outcome.content = text
+                    outcome.title = _markdown_title(text) if "markdown" in lowered_ctype else ""
+                else:
+                    outcome.title = page_title(response.text or "")
+                    outcome.content = extract_text(body, outcome.url)
+                    if (
+                        ("html" in lowered_ctype or "xml" in lowered_ctype or not lowered_ctype)
+                        and _is_title_only_shell(outcome.content, outcome.title)
+                    ):
+                        outcome.block_class = "js_required"
+                        outcome.signals.append("title_only_shell")
+            elif block_class in ("challenge", "forbidden", "auth_required", "payment_required", "rate_limited"):
+                outcome.error = f"HTTP {status} classified as {block_class}"
+            return outcome
+    except Exception:  # noqa: BLE001 - optional TLS retry must never crash http_stage
+        return None
+    return None
+
+
 def http_stage(
     url: str,
     *,
@@ -568,7 +672,12 @@ def http_stage(
     sleep: Callable[[float], None] = time.sleep,
     prefer_markdown: bool = True,
 ) -> StageOutcome:
-    """Stage 1: honest HTTP, optional Markdown negotiation, trafilatura extraction."""
+    """Stage 1: honest HTTP, optional Markdown negotiation, trafilatura extraction.
+
+    When *client* is not injected and honest ``httpx`` hits a ``challenge`` (with no
+    policy disallow header), retries once using ``curl_cffi`` Chrome TLS impersonation.
+    Hard stops (401/402/403/404/policy blocks) are never retried.
+    """
     started = time.monotonic()
     owns = client is None
     http = client or page_client(timeout)
@@ -582,6 +691,14 @@ def http_stage(
                 outcome = _http_attempt(http, url, timeout=timeout, prefer_markdown=prefer_markdown)
         elif outcome.block_class == "error" and (outcome.status or 0) >= 500:
             outcome = _http_attempt(http, url, timeout=timeout, prefer_markdown=prefer_markdown)
+        elif (
+            owns
+            and outcome.block_class == "challenge"
+            and not response_policy_block(outcome.http_headers)
+        ):
+            tls_outcome = _curl_cffi_attempt(url, timeout=timeout, prefer_markdown=prefer_markdown)
+            if tls_outcome is not None and tls_outcome.block_class == "ok":
+                outcome = tls_outcome
     except Exception as exc:  # noqa: BLE001 - one URL never raises the batch
         outcome = StageOutcome(
             stage="http", block_class="error", url=url, error=f"http stage failed: {exc}"
@@ -607,6 +724,91 @@ def _markdown_title(text: str) -> str:
         if stripped.startswith("# "):
             return stripped[2:].strip()
     return ""
+
+
+_COOKIE_BANNER_PHRASES: tuple[str, ...] = (
+    "technologies like cookies",
+    "consenting to these technologies",
+    "we use cookies",
+    "accept all cookies",
+    "manage consent",
+    "cookie preferences",
+)
+
+_COMMUNITY_EXTRACT_HOSTS: tuple[str, ...] = (
+    "news.ycombinator.com",
+    "reddit.com",
+    "stackoverflow.com",
+    "stackexchange.com",
+    "serverfault.com",
+    "superuser.com",
+    "askubuntu.com",
+)
+
+
+def _is_community_extract_url(url: str) -> bool:
+    try:
+        host = (urlparse(str(url or "")).hostname or "").strip().lower().rstrip(".")
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if any(host == d or host.endswith("." + d) for d in _COMMUNITY_EXTRACT_HOSTS):
+        return True
+    first = host.split(".", 1)[0]
+    return first in ("discourse", "discussion", "discussions", "forum", "community")
+
+
+def _looks_like_cookie_banner(text: str) -> bool:
+    clean = (text or "").strip().lower()
+    if not clean or len(clean) >= 2500:
+        return False
+    hits = sum(1 for phrase in _COOKIE_BANNER_PHRASES if phrase in clean)
+    return hits >= 1
+
+
+def _extract_pdf_text(body: bytes, *, timeout: float = PDF_TIMEOUT_SECONDS) -> str:
+    """Extract text from PDF bytes via system ``pdftotext`` (no raw ``%PDF-`` output)."""
+    if not body or len(body) > PDF_MAX_BYTES:
+        return ""
+    binary = shutil.which("pdftotext")
+    if not binary:
+        return ""
+    try:
+        proc = subprocess.run(
+            [binary, "-layout", "-q", "-", "-"],
+            input=body,
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if proc.returncode != 0 or not proc.stdout:
+        return ""
+    text = proc.stdout.decode("utf-8", errors="replace").strip()
+    if not text or text.startswith("%PDF-"):
+        return ""
+    return redact_sensitive_text(text)
+
+
+def _is_title_only_shell(content: str, title: str) -> bool:
+    body = (content or "").strip()
+    if len(body) >= 80:
+        return False
+    if not body:
+        return True
+    lines = [re.sub(r"[\s#\-\|:]+", " ", ln).strip().lower() for ln in body.splitlines() if ln.strip()]
+    unique_lines = list(dict.fromkeys(lines))
+    norm_body = " ".join(unique_lines).strip()
+    norm_title = re.sub(r"[\s#\-\|:]+", " ", (title or "")).strip().lower()
+    if norm_title and (
+        norm_body == norm_title
+        or norm_title.startswith(norm_body)
+        or norm_body.replace(norm_title, "").strip() == ""
+    ):
+        return True
+    return False
 
 
 def _http_attempt(
@@ -643,13 +845,27 @@ def _http_attempt(
     )
     if block_class == "ok":
         lowered_ctype = content_type.split(";", 1)[0].strip().lower()
-        if any(lowered_ctype == token or lowered_ctype.startswith(token) for token in _PASSTHROUGH_CONTENT_TYPES):
+        if lowered_ctype == "application/pdf" or body.startswith(b"%PDF-"):
+            pdf_text = _extract_pdf_text(body)
+            if pdf_text:
+                outcome.content = pdf_text
+                outcome.signals.append("pdf:pdftotext")
+            else:
+                outcome.block_class = "error"
+                outcome.error = "PDF extraction unavailable or returned no readable text"
+        elif any(lowered_ctype == token or lowered_ctype.startswith(token) for token in _PASSTHROUGH_CONTENT_TYPES):
             text = (response.text or "").strip()
             outcome.content = text
             outcome.title = _markdown_title(text) if "markdown" in lowered_ctype else ""
         else:
             outcome.title = page_title(response.text or "")
             outcome.content = extract_text(body, final_url)
+            if (
+                ("html" in lowered_ctype or "xml" in lowered_ctype or not lowered_ctype)
+                and _is_title_only_shell(outcome.content, outcome.title)
+            ):
+                outcome.block_class = "js_required"
+                outcome.signals.append("title_only_shell")
     elif block_class in ("challenge", "forbidden", "auth_required", "payment_required", "rate_limited"):
         outcome.error = f"HTTP {response.status_code} classified as {block_class}"
     return outcome
@@ -684,11 +900,25 @@ def packaged_chromium_path() -> str:
     return ""
 
 
+def _preferred_chrome_path() -> str:
+    """Return real Google Chrome on PATH if installed (genuine Chrome Client Hints)."""
+    return shutil.which("google-chrome") or ""
+
+
 def _launch_chromium(chromium: Any, args: Sequence[str], executable_path: str | None) -> Any:
-    """Launch the full browser, pinned to *executable_path* when Playwright has no build."""
+    """Launch the full browser with ``--enable-automation`` removed."""
+    kwargs: dict[str, Any] = {
+        "headless": False,
+        "args": list(args),
+        "ignore_default_args": ["--enable-automation"],
+    }
     if executable_path:
-        return chromium.launch(headless=False, args=list(args), executable_path=executable_path)
-    return chromium.launch(headless=False, args=list(args))
+        kwargs["executable_path"] = executable_path
+    try:
+        return chromium.launch(**kwargs)
+    except TypeError:
+        kwargs.pop("ignore_default_args", None)
+        return chromium.launch(**kwargs)
 
 
 def _chromium_skipped(url: str, exc: BaseException) -> StageOutcome:
@@ -772,19 +1002,28 @@ def chromium_stage(
                     browser = None
 
             if browser is None:
-                # Playwright's managed build wins; only when it is missing does a Chromium on
-                # PATH stand in. If launch still fails (an incomplete managed dir, an
-                # incompatible packaged build), the rung is skipped with the real error.
-                executable_path = None if playwright_chromium_build() is not None else packaged_chromium_path()
-                executable_path = executable_path or None
+                # Prefer real installed Google Chrome for authentic Client Hints/TLS;
+                # otherwise Playwright's managed build wins over generic Chromium.
+                real_chrome = _preferred_chrome_path()
+                managed_build = playwright_chromium_build()
+                executable_path = (
+                    real_chrome
+                    or (None if managed_build is not None else packaged_chromium_path())
+                    or None
+                )
                 try:
                     browser = _launch_chromium(runtime.chromium, args, executable_path)
                 except Exception as first_exc:  # noqa: BLE001 - missing browser binary
-                    fallback = packaged_chromium_path() if executable_path is None else ""
-                    if not fallback:
+                    if real_chrome and managed_build is not None:
+                        fallback: str | None = None
+                    elif executable_path is None:
+                        fallback = packaged_chromium_path() or ""
+                    else:
+                        fallback = ""
+                    if fallback == "" and not (real_chrome and managed_build is not None):
                         return _chromium_skipped(url, first_exc)
                     try:
-                        browser = _launch_chromium(runtime.chromium, args, fallback)
+                        browser = _launch_chromium(runtime.chromium, args, fallback or None)
                     except Exception as exc:  # noqa: BLE001
                         return _chromium_skipped(url, exc)
 
@@ -1169,6 +1408,15 @@ def fetch(
                 outcome = http_stage(
                     url, client=client, sleep=sleep, prefer_markdown=repo_fast_path
                 )
+                if (
+                    outcome.block_class == "challenge"
+                    and not response_policy_block(outcome.http_headers)
+                ):
+                    tls_outcome = _curl_cffi_attempt(
+                        url, timeout=HTTP_TIMEOUT_SECONDS, prefer_markdown=repo_fast_path
+                    )
+                    if tls_outcome is not None and tls_outcome.block_class == "ok":
+                        outcome = tls_outcome
             elif stage == "chromium":
                 chrome_fn = chromium or chromium_stage
                 chrome_kwargs: dict[str, Any] = {"cookies": cookies}
@@ -1290,8 +1538,21 @@ def fetch_many(
     return [fetch(str(url), store=store, settings=settings, **kwargs) for url in urls]
 
 
+def _curl_cffi_available() -> bool:
+    try:
+        import curl_cffi  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
 def _start_stage(store: Store | None, domain: str) -> int:
-    """Start at the rung that worked before, or at the browser after a challenge (PLAN.md:99-104)."""
+    """Start at the rung that worked before, or at the browser after a challenge (PLAN.md:99-104).
+
+    When ``curl_cffi`` is installed, a remembered ``challenge`` still tries ``http``
+    first so Chrome TLS impersonation can resolve TLS-only gates in ~1s without
+    launching Chromium.
+    """
     if store is None:
         return 0
     memory = store.domain_memory_get(domain)
@@ -1300,6 +1561,8 @@ def _start_stage(store: Store | None, domain: str) -> int:
     worked = memory.get("stage_that_worked")
     if worked in STAGES:
         return STAGES.index(worked)
+    if memory.get("block_class") == "challenge" and _curl_cffi_available():
+        return 0
     if memory.get("block_class") in CLIMB_CLASSES:
         return STAGES.index("chromium")
     return 0
@@ -1453,14 +1716,20 @@ def page_title(html: str) -> str:
 
 
 def extract_text(body: bytes | str, url: str = "") -> str:
-    """trafilatura first; a clean-text fallback for minimal pages it refuses.
+    """trafilatura first; a clean-text fallback for minimal, cookie-gated, or thin pages.
 
     Returns "" when there is nothing readable, which the ladder treats as a shell page and
-    climbs from.
+    climbs from. Raw PDF bytes are routed through ``_extract_pdf_text`` rather than decoded
+    as UTF-8.
     """
+    if isinstance(body, bytes) and body.startswith(b"%PDF-"):
+        return _extract_pdf_text(body)
     html = body.decode("utf-8", errors="replace") if isinstance(body, bytes) else str(body or "")
     if not html.strip():
         return ""
+    if html.lstrip().startswith("%PDF-"):
+        return ""
+    is_community = _is_community_extract_url(url)
     try:
         from trafilatura import extract as trafilatura_extract
 
@@ -1468,7 +1737,7 @@ def extract_text(body: bytes | str, url: str = "") -> str:
             text = trafilatura_extract(
                 html,
                 url=url or None,
-                include_comments=False,
+                include_comments=is_community,
                 include_tables=True,
                 favor_recall=True,
                 output_format="markdown",
@@ -1477,15 +1746,30 @@ def extract_text(body: bytes | str, url: str = "") -> str:
             text = trafilatura_extract(
                 html,
                 url=url or None,
-                include_comments=False,
+                include_comments=is_community,
                 include_tables=True,
                 favor_recall=True,
             )
     except Exception:  # noqa: BLE001 - extraction is best effort
         text = None
-    if text and text.strip():
-        return redact_sensitive_text(text.strip())
-    return redact_sensitive_text(clean_html(html))
+    cleaned_traf = (text or "").strip()
+    if not cleaned_traf:
+        return redact_sensitive_text(clean_html(html))
+
+    # Guard against cookie-consent banners, stripped disambiguation lists, and
+    # truncated community/forum threads where clean_html preserves real content.
+    need_fallback = _looks_like_cookie_banner(cleaned_traf)
+    if not need_fallback and ("<li" in html.lower() or is_community):
+        fallback = clean_html(html)
+        if fallback and len(cleaned_traf) < int(len(fallback) * 0.65):
+            if is_community or "<li" in html.lower():
+                if not _looks_like_cookie_banner(fallback):
+                    return redact_sensitive_text(fallback)
+    if need_fallback:
+        fallback = clean_html(html)
+        if fallback and len(fallback) > len(cleaned_traf):
+            return redact_sensitive_text(fallback)
+    return redact_sensitive_text(cleaned_traf)
 
 
 def clean_html(html: str) -> str:

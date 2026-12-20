@@ -37,7 +37,7 @@ Hermes tool layer
 | `sluice/provider.py` | The single `WebSearchProvider` named `sluice`. Capability flags, availability, lazy router and store construction, failure envelopes. |
 | `sluice/config.py` | Runtime view of `plugin.yaml` `config_schema`: defaults, saved settings, credentials, tier normalization, plugin data directory. |
 | `sluice/router.py` | Tier policy, candidate ordering, adaptive/ML decision routing, parallel fan-out, budgets, fallback, cache keys, winner metadata. |
-| `sluice/ranking.py` | Query intent detection, adaptive provider scoring, System-1 ML decision models, RRF fusion, and local/API/cross-encoder result re-rankers. |
+| `sluice/ranking.py` | Query intent detection, adaptive provider scoring, System-1 ML decision models (provider routing, pointwise `decision` re-ranking, and direct-criteria `gemini_choice`), RRF fusion, and local/API/cross-encoder result re-rankers with timeout, fallback, and history demotion. |
 | `sluice/repo_fetch.py` | Public GitHub REST API fast path for repository, file, directory, and issue/PR URLs. |
 | `sluice/llamacpp_install.py` | Prebuilt `llama-server` binary downloader into Sluice's plugin data directory when Hermes/system `llama.cpp` is absent. |
 | `sluice/backends/__init__.py` | `BackendSpec` registry, `Backend` base class, mode and tier resolution, `make_backend`, `specs`. |
@@ -98,6 +98,24 @@ The provider boundary is total: no exception crosses `provider.search` or
 `provider.extract`, which is what lets cron, gateway and subagent sessions use the native
 tools safely.
 
+## Routing feedback and optional page checks
+
+`quality.py` adjusts the existing score within each tier. Keenable gets a first-pass preference,
+Brave gets its largest lift on general and news requests, Parallel on documentation, code and
+research. DeepSeek gets a penalty for general and research requests. These are initial biases;
+they fade as page observations accumulate. A slot's intent-specific search signal measures
+result fill and descriptive text, with failed calls scored zero. Its separate read signal uses
+actual extractions of attributed URLs. Neither signal verifies factual correctness. Sparse
+observations have less influence. Known paid call prices incur a capped penalty. When a decision
+provider is active its vote carries 10% in this mode, 60% with `quality_routing` off.
+Custom order takes precedence over provider decisions. No tier or circuit is bypassed.
+
+`extraction_probe` is opt-in. After a successful Gemini ranking, the first two candidates can
+receive `readability_probe` metadata. A blocked or unreadable leader only swaps with a readable
+runner-up. Timeouts, redirects, unsupported types and oversize responses are inconclusive.
+The check uses no browser, ignores page instructions, respects robots and response policy,
+and does not enqueue handoffs. The original rank score is preserved; `position` is final.
+
 ## Search path, ingestion to result
 
 1. Hermes calls `web_search`, which calls `SluiceWebSearchProvider.search`. The provider
@@ -110,7 +128,7 @@ tools safely.
    was removed or whose circuit is open is treated as a miss.
 4. `Router.candidates` builds the candidate list: drop backends without the requested
    capability, without a usable access mode, outside `tier_order`, or with an open circuit
-   or exhausted quota. Sort by tier index, then query-class preference, then latency EMA,
+   or exhausted quota. Sort in auto mode by tier index, then adaptive score (or query-class preference), then latency EMA,
    then id. The search loop asks for the unfiltered list (`respect_store=False`) so a
    backend the breaker holds back is still counted and reported rather than silently
    disappearing from the ladder.
@@ -139,6 +157,69 @@ tools safely.
 
 Cache writes go through `Store.cache_put`, which also runs eviction. Cache reads update
 `last_hit_at` and `hits`, which is what the LRU phase sorts on.
+
+## Ranking and re-ranking
+
+Provider selection and document re-ranking are separate steps, and the configured
+decision model touches only the ones each mode says it touches:
+
+1. **Candidates and routing.** `Router.candidates` orders providers by tier and adaptive
+   score. `Router.search` then calls `_apply_decision_model` to refine the order within a
+   tier when a decision provider is configured. Document ranking happens after retrieval.
+2. **Collection and fusion.** `search_fanout` (shipped default `1`) tries candidates
+   sequentially; at `2` or `3` it queries that many concurrently and merges the successful
+   batches with Reciprocal Rank Fusion (`fuse_results` in `sluice/ranking.py`), producing
+   the fusion order. At fan-out `1` there is a single provider's order and nothing fused.
+3. **Re-ranking.** The collected rows go through the configured `reranker_mode` (shipped
+   default `local`):
+
+   | Mode | Mechanism | Depends on routing / decision config? |
+   |---|---|---|
+   | `local` | Explicit lexical (BM25-style) scoring. Stays lexical even when decision routing is on; enabling `decision_model_provider` no longer turns `local` into a decision re-ranker. | No |
+   | `decision` | Pointwise `noul`: one relevance judgment per document from the configured `decision_model_provider`, rows ordered by those judgments. | Yes — needs a configured decision provider |
+   | `gemini_choice` | Gemini Decisions called directly with per-document criteria (URL, title, snippet). Default model `gemini-decision-2`; `decision_model` overrides it only when `decision_model_provider` is `gemini`. | No — independent of routing and of `decision_model_provider` being set |
+   | `gemini` | Authority-aware generation prompt asking for a ranking. | No (needs `GEMINI_API_KEY`) |
+   | `llamacpp` | Local cross-encoder GGUF (`llama-server --reranking`; Qwen by default). Optional. | No |
+   | `cohere` / `jina` / `ollama` | That provider's re-ranker. | No |
+   | `off` | Raw order: provider order, or RRF fusion order after fan-out. | No re-ranking attempted |
+
+4. **Fusion-aware blending (Gemini choice only).** `reranker_rrf_weight` (default `25`,
+   `0..100`) blends the RRF fusion order into a successful `gemini_choice` ranking. It is
+   consulted only by `gemini_choice`, and only when fusion actually produced an order: at
+   `search_fanout: 1` (or with a single successful batch) there is no fusion, so there is
+   no blend and the weight has no effect. For weight fraction `w`, the score before history is
+   `(1 - w) * probability / max_probability + w * rrf_score / max_rrf_score`.
+   The router applies the requested result limit after scoring the full returned pool.
+5. **History demotion.** With `reranker_history` on (default `true`), a successful
+   `gemini_choice` or `gemini` re-rank demotes domains already known to be inaccessible.
+   Unresolved challenges, JavaScript requirements and rate limits reduce the score by 25%;
+   policy, access, authentication and payment blocks reduce it by 40%. A working extraction
+   stage or expired record removes the penalty. Other modes and fallbacks skip this step.
+   A cache hit rechecks blocks, keeps per-row provenance and reports zero ranking time.
+   A failed model ranking is never cached as a successful one.
+
+**Failure behavior.** A model re-ranking attempt is bounded by `reranker_timeout_ms`
+(default `1500`, range `100..10000`). If the requested mode cannot be applied — missing
+credential, `decision` with the provider `off`, an unreachable loopback server, an
+HTTP/transport error, an unusable response, or the timeout expiring — the search still
+succeeds and the rows keep an order chosen by `reranker_fallback`: `rrf` (default)
+preserves the pre-rerank order (fusion order when fan-out fused, otherwise provider
+order); `local` applies the explicit lexical re-ranker instead.
+
+**Metadata.** Each row reports the ranking outcome separately from the search-backend
+outcome: `reranker_requested` (configured mode), `reranker` (effective mode that produced
+the order), `reranker_fallback_reason` (present only on a re-ranker fallback), and
+`reranker_elapsed_ms` (time in the re-ranking step). `fallback_used` is unrelated: it
+means an earlier *search backend* candidate failed or was held back, not that the
+re-ranker fell back.
+
+**Migration note.** Installs that relied on `reranker_mode: local` together with a
+configured `decision_model_provider` to get decision-model document ranking now get the
+lexical re-ranker under `local`; set `reranker_mode: decision` to keep decision-model
+ranking explicitly. The shipped defaults (`local`, fan-out `1`) need no change. For
+research with a Gemini key, fan-out `3` plus `gemini_choice` is the recommended preset —
+a configuration recommendation, with no claim about accuracy, latency, or cost. Qwen via
+`llamacpp` remains optional and is used only in that mode.
 
 ## Extract path, ingestion to result
 
@@ -293,7 +374,8 @@ appears in every surface without further wiring.
 
 Not in this release:
 
-- Parallel or racing fan-out and result fusion. Routing is sequential.
+- Racing fan-out beyond the configured `search_fanout` (max `3`, shipped default `1`) with
+  its RRF fusion. Routing is sequential unless fan-out is raised.
 - Per-domain routing rules set by the user. `domain_memory` is automatic, not configurable.
 - TLS impersonation profiles. The HTTP rung identifies itself honestly as `Sluice/1.0`.
 - Answer synthesis and deep research mode.

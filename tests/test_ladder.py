@@ -560,6 +560,7 @@ def _install_fake_playwright(monkeypatch, *, failures: int = 0) -> _FakePlaywrig
 def test_chromium_stage_passes_packaged_binary_when_playwright_has_no_build(monkeypatch):
     """F3: the ladder must use a Chromium already on PATH instead of skipping the rung."""
     runtime = _install_fake_playwright(monkeypatch)
+    monkeypatch.setattr("sluice.ladder._preferred_chrome_path", lambda: "")
     monkeypatch.setattr("sluice.ladder.playwright_chromium_build", lambda: None)
     monkeypatch.setattr("sluice.ladder.packaged_chromium_path", lambda: "/usr/bin/chromium")
 
@@ -572,6 +573,7 @@ def test_chromium_stage_passes_packaged_binary_when_playwright_has_no_build(monk
 
 def test_chromium_stage_prefers_the_managed_build_and_passes_no_executable(monkeypatch):
     runtime = _install_fake_playwright(monkeypatch)
+    monkeypatch.setattr("sluice.ladder._preferred_chrome_path", lambda: "")
     monkeypatch.setattr(
         "sluice.ladder.playwright_chromium_build", lambda: "/home/x/.cache/ms-playwright/chromium-1"
     )
@@ -585,6 +587,7 @@ def test_chromium_stage_prefers_the_managed_build_and_passes_no_executable(monke
 
 def test_chromium_stage_retries_with_packaged_binary_when_playwright_launch_fails(monkeypatch):
     runtime = _install_fake_playwright(monkeypatch, failures=1)
+    monkeypatch.setattr("sluice.ladder._preferred_chrome_path", lambda: "")
     monkeypatch.setattr(
         "sluice.ladder.playwright_chromium_build", lambda: "/home/x/.cache/ms-playwright/chromium-1"
     )
@@ -596,6 +599,21 @@ def test_chromium_stage_retries_with_packaged_binary_when_playwright_launch_fail
     assert len(runtime.chromium.calls) == 2
     assert "executable_path" not in runtime.chromium.calls[0]
     assert runtime.chromium.calls[1]["executable_path"] == "/usr/bin/chromium"
+
+
+def test_chromium_stage_prefers_real_chrome_and_falls_back_to_managed_build(monkeypatch):
+    runtime = _install_fake_playwright(monkeypatch, failures=1)
+    monkeypatch.setattr("sluice.ladder._preferred_chrome_path", lambda: "/opt/google/chrome/google-chrome")
+    monkeypatch.setattr(
+        "sluice.ladder.playwright_chromium_build", lambda: "/home/x/.cache/ms-playwright/chromium-1"
+    )
+
+    outcome = chromium_stage("https://example.test/page")
+
+    assert outcome.block_class == "ok"
+    assert len(runtime.chromium.calls) == 2
+    assert runtime.chromium.calls[0]["executable_path"] == "/opt/google/chrome/google-chrome"
+    assert "executable_path" not in runtime.chromium.calls[1]
 
 
 @pytest.mark.parametrize(
@@ -1035,3 +1053,259 @@ def test_chromium_stage_reads_lent_cdp_tab_without_navigating_or_closing(monkeyp
     assert page.closed is False
     assert lent_browser.contexts[0].closed is False
     assert lent_browser.closed is False
+
+
+# ── Extraction quality fixes: PDF, cookie banners, disambig, forums, shells ──
+
+
+def test_http_stage_extracts_pdf_bytes_via_pdftotext(monkeypatch):
+    from sluice import ladder
+
+    monkeypatch.setattr(ladder, "_extract_pdf_text", lambda body, timeout=ladder.PDF_TIMEOUT_SECONDS: "Parsed PDF text about Great Wall.")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/pdf"},
+            content=b"%PDF-1.4 binary payload...",
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    outcome = ladder.http_stage("https://example.com/report.pdf", client=client)
+    assert outcome.block_class == "ok"
+    assert "Parsed PDF text" in outcome.content
+    assert not outcome.content.startswith("%PDF-")
+    assert "pdf:pdftotext" in outcome.signals
+
+
+def test_http_stage_errors_cleanly_when_pdf_extraction_empty(monkeypatch):
+    from sluice import ladder
+
+    monkeypatch.setattr(ladder, "_extract_pdf_text", lambda body, timeout=ladder.PDF_TIMEOUT_SECONDS: "")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/pdf"},
+            content=b"%PDF-1.4 unreadable...",
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    outcome = ladder.http_stage("https://example.com/scan.pdf", client=client)
+    assert outcome.block_class == "error"
+    assert "%PDF-" not in outcome.content
+    assert "PDF extraction" in (outcome.error or "")
+
+
+def test_extract_text_never_returns_raw_pdf_string():
+    from sluice.ladder import extract_text
+
+    assert extract_text("%PDF-1.4\n1 0 obj", "https://example.com/doc.pdf") == ""
+
+
+def test_extract_text_falls_back_on_cookie_banner(monkeypatch):
+    import sys
+    import types
+    from sluice import ladder
+
+    fake_traf = types.ModuleType("trafilatura")
+    fake_traf.extract = lambda *a, **kw: "We use technologies like cookies to store device information. Consenting to these technologies allows us to process data."
+    monkeypatch.setitem(sys.modules, "trafilatura", fake_traf)
+
+    html = (
+        "<html><body><main><h1>Nobel Prize in Literature 2024</h1>"
+        "<p>The Nobel Prize in Literature 2024 was awarded to the South Korean author Han Kang "
+        "for her intense poetic prose that confronts historical traumas and exposes the fragility of human life.</p>"
+        "</main></body></html>"
+    )
+    out = ladder.extract_text(html, "https://www.nobelprize.org/prizes/literature/2024/summary/")
+    assert "Han Kang" in out
+
+
+def test_extract_text_falls_back_on_thin_disambiguation_list(monkeypatch):
+    import sys
+    import types
+    from sluice import ladder
+
+    fake_traf = types.ModuleType("trafilatura")
+    fake_traf.extract = lambda *a, **kw: "Capital of Georgia may refer to:"
+    monkeypatch.setitem(sys.modules, "trafilatura", fake_traf)
+
+    html = (
+        "<html><body><main><h1>Capital of Georgia</h1>"
+        "<ul><li>In country of Georgia: Tbilisi, present capital</li>"
+        "<li>In U.S. state of Georgia: Atlanta, present capital</li></ul></main></body></html>"
+    )
+    out = ladder.extract_text(html, "https://en.wikipedia.org/wiki/Capital_of_Georgia")
+    assert "Tbilisi" in out and "Atlanta" in out
+
+
+def test_extract_text_enables_comments_on_community_hosts(monkeypatch):
+    import sys
+    import types
+    from sluice import ladder
+
+    seen: list[bool] = []
+    fake_traf = types.ModuleType("trafilatura")
+
+    def fake_extract(*a, **kw):
+        seen.append(bool(kw.get("include_comments")))
+        return "Full forum discussion with real comments " * 6
+
+    fake_traf.extract = fake_extract
+    monkeypatch.setitem(sys.modules, "trafilatura", fake_traf)
+
+    ladder.extract_text("<html><body><p>OP</p></body></html>", "https://news.ycombinator.com/item?id=123")
+    ladder.extract_text("<html><body><p>Article</p></body></html>", "https://example.org/post")
+    assert seen == [True, False]
+
+
+def test_http_stage_marks_title_only_shell_as_js_required():
+    from sluice.ladder import http_stage
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/html"},
+            text="<html><head><title>A Tour of Go</title></head><body><h1>A Tour of Go</h1><p>A Tour of Go</p></body></html>",
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    outcome = http_stage("https://go.dev/tour/concurrency/4", client=client)
+    assert outcome.block_class == "js_required"
+    assert "title_only_shell" in outcome.signals
+
+
+def test_http_timeout_is_capped_fast():
+    from sluice.ladder import HTTP_TIMEOUT_SECONDS
+
+    assert 15.0 <= HTTP_TIMEOUT_SECONDS <= 20.0
+
+
+def test_http_stage_uses_curl_cffi_fallback_only_on_challenge(monkeypatch):
+    from sluice import ladder
+
+    seen: list[str] = []
+
+    def fake_cffi(url, *, timeout, prefer_markdown=True):
+        seen.append(url)
+        return ladder.StageOutcome(
+            stage="http",
+            block_class="ok",
+            status=200,
+            url=url,
+            content="Recovered content via curl_cffi.",
+            signals=["http:curl_cffi"],
+        )
+
+    monkeypatch.setattr(ladder, "_curl_cffi_attempt", fake_cffi)
+    monkeypatch.setattr(
+        ladder,
+        "_http_attempt",
+        lambda http, url, **kw: ladder.StageOutcome(stage="http", block_class="challenge", status=200, url=url),
+    )
+    outcome = ladder.http_stage("https://example.com/gated")
+    assert outcome.block_class == "ok"
+    assert "http:curl_cffi" in outcome.signals
+    assert seen == ["https://example.com/gated"]
+
+    # Hard stop (403 forbidden) must NEVER invoke curl_cffi.
+    seen.clear()
+    monkeypatch.setattr(
+        ladder,
+        "_http_attempt",
+        lambda http, url, **kw: ladder.StageOutcome(stage="http", block_class="forbidden", status=403, url=url),
+    )
+    outcome_403 = ladder.http_stage("https://example.com/secret")
+    assert outcome_403.block_class == "forbidden"
+    assert seen == []
+
+
+def test_curl_cffi_blocks_redirect_to_private_host(monkeypatch):
+    import sys
+    import types
+    from sluice import ladder
+
+    fake_req = types.ModuleType("curl_cffi.requests")
+
+    class _Resp:
+        status_code = 302
+        headers = {"location": "http://169.254.169.254/latest/meta-data/"}
+        content = b""
+        text = ""
+        url = "https://example.com/bounce"
+
+    fake_req.get = lambda *a, **kw: _Resp()
+    fake_pkg = types.ModuleType("curl_cffi")
+    fake_pkg.requests = fake_req
+    monkeypatch.setitem(sys.modules, "curl_cffi", fake_pkg)
+    monkeypatch.setitem(sys.modules, "curl_cffi.requests", fake_req)
+
+    outcome = ladder._curl_cffi_attempt("https://example.com/bounce", timeout=5.0)
+    assert outcome is not None
+    assert outcome.block_class == "error"
+    assert "SSRF guard" in (outcome.error or "")
+
+
+def test_fetch_retries_with_curl_cffi_on_http_challenge(monkeypatch):
+    from sluice import ladder
+
+    seen: list[str] = []
+
+    monkeypatch.setattr(ladder, "robots_allowed", lambda url, **kw: (True, ""))
+    monkeypatch.setattr(
+        ladder,
+        "http_stage",
+        lambda url, **kw: ladder.StageOutcome(stage="http", block_class="challenge", status=403, url=url),
+    )
+
+    def fake_cffi(url, *, timeout, prefer_markdown=True):
+        seen.append(url)
+        return ladder.StageOutcome(
+            stage="http",
+            block_class="ok",
+            status=200,
+            url=url,
+            content="Full Britannica text via curl_cffi.",
+            signals=["http:curl_cffi"],
+        )
+
+    monkeypatch.setattr(ladder, "_curl_cffi_attempt", fake_cffi)
+    item = ladder.fetch("https://www.britannica.com/topic/Berlin-Wall", settings={"handoffs_enabled": False})
+    assert item["block_class"] == "ok"
+    assert "Full Britannica text" in item["content"]
+    assert seen == ["https://www.britannica.com/topic/Berlin-Wall"]
+
+
+def test_launch_chromium_strips_enable_automation():
+    from sluice.ladder import _launch_chromium
+
+    captured: list[dict] = []
+
+    class _FakeChromium:
+        def launch(self, **kwargs):
+            captured.append(kwargs)
+            return object()
+
+    _launch_chromium(_FakeChromium(), ["--headless=new"], "/home/abhi/.local/bin/google-chrome")
+    assert captured[0]["ignore_default_args"] == ["--enable-automation"]
+    assert captured[0]["executable_path"] == "/home/abhi/.local/bin/google-chrome"
+
+
+def test_classify_ignores_noscript_banner_inside_full_static_article():
+    from sluice import ladder
+
+    # Mirrors medlineplus.gov: a harmless <noscript> banner next to real prose.
+    prose = " ".join(["Human cells normally contain forty-six chromosomes arranged in pairs."] * 15)
+    html = (
+        f"<html><body><noscript><span>To use sharing features, please enable JavaScript.</span>"
+        f"</noscript><main><p>{prose}</p></main></body></html>"
+    ).encode()
+    assert ladder.classify(200, {"content-type": "text/html"}, html, "text/html") == "ok"
+
+
+def test_classify_still_flags_thin_js_shell():
+    from sluice import ladder
+
+    html = b"<html><body><noscript>Please enable JavaScript to continue.</noscript><div id='root'></div></body></html>"
+    assert ladder.classify(200, {"content-type": "text/html"}, html, "text/html") == "js_required"

@@ -11,9 +11,14 @@ name.
   simultaneous keyless + keyed slots, draggable custom routing order, per-provider search
   depth/mode selectors, and Gemini Google Search grounding (`gemini-3.5-flash-lite`).
 - **ML decision models & re-rankers.** Built-in adaptive provider scoring, optional System-1 ML
-  decision models (`gemini`, `openai`, `typesafe`, or local `llama.cpp`), optional parallel
-  fan-out (`search_fanout`) with Reciprocal Rank Fusion (RRF), and zero-latency local BM25 or
-  local cross-encoder GGUF re-ranking (`Qwen3-Reranker-0.6B-Q8_0-GGUF`).
+  decision models (`gemini`, `openai`, `typesafe`, or local `llama.cpp`) for routing, optional
+  parallel fan-out (`search_fanout`, shipped default `1`) with Reciprocal Rank Fusion (RRF),
+  and re-ranking whose shipped default is explicit lexical `local`. Modes include `decision`
+  (pointwise for the configured decision provider), `gemini_choice` (Gemini Decisions with
+  direct document criteria, independent of routing), `gemini` (authority-aware generation
+  prompt), and optional local cross-encoder GGUF (`llamacpp`, `Qwen3-Reranker-0.6B-Q8_0-GGUF`).
+  For research with a Gemini key, fan-out `3` plus `gemini_choice` is the recommended preset;
+  this is a configuration recommendation, not a guarantee of result quality.
 - **Local extraction, CDP & handoffs.** `httpx` (`Accept: text/markdown`) plus GitHub REST API
   repo fast path first, real Chromium (Playwright or loopback CDP attach with tab lending)
   second, and Camofox third — with domain guardrails, sensitive form masking, secret
@@ -273,17 +278,33 @@ Sluice makes network calls only when you or a Hermes tool ask it to. The destina
   When enabled in Settings ▸ Sluice, local `js_required` or transport failures can fall back
   to enabled provider extract APIs in your routing order (never overriding policy, auth,
   paywall, forbidden, rate-limit, or challenge stops).
+- **Search quality feedback**: `quality_routing` uses provider performance by intent and
+  page readability in adaptive routing. `extraction_probe` (off by default) optionally
+  checks the top two Gemini-ranked links via HTTP before returning them. See
+  [routing feedback](docs/architecture.md#routing-feedback-and-optional-page-checks).
 - **Adaptive decision model & result re-ranker**: `adaptive_routing` (default `true`) scores
   providers within each tier by query intent, rolling reliability, latency EMA, and result
-  quality; `decision_model_provider` optionally calls a System-1 ML Decision Model (`gemini`
-  `gemini-decision-1`, `openai` `gpt-6-luna` at `api.openai.com` via `OPENAI_API_KEY`,
+  quality; `decision_model_provider` optionally calls a System-1 ML Decision Model
+  (`gemini` `gemini-decision-2`, `openai` `gpt-6-luna` at `api.openai.com` via `OPENAI_API_KEY`,
   `typesafe` `jev-latest` at `api.typesafe.ai` via `TYPESAFE_API_KEY`, or loopback `llamacpp`
-  `/v1/systemone`); `search_fanout` (default `1`, up to `3`) enables concurrent multi-provider
-  RRF fusion; `reranker_mode` defaults to `local` (zero-latency BM25/RRF) and optionally supports
-  `llamacpp` (local cross-encoder GGUF via `llama-server --reranking` from `huggingface.co`,
-  reusing Hermes' or system `llama.cpp` when present or installing on explicit `install llamacpp`),
-  `gemini`, `cohere` (`api.cohere.com` via `COHERE_API_KEY`), `jina` (`api.jina.ai` via
-  `JINA_API_KEY`), or loopback `ollama` (`reranker_ollama_url`).
+  `/v1/systemone`) for routing and, in pointwise `noul` form, for `reranker_mode: decision`;
+  `search_fanout` (shipped default `1`, up to `3`) enables concurrent multi-provider RRF
+  fusion. `reranker_mode` also ships as `local` (default): explicit lexical re-ranking even
+  when decision routing is on, while `off` preserves raw order. `gemini_choice` uses Gemini
+  Decisions with direct document criteria (URL, title, snippet), independent of routing, via
+  `GEMINI_API_KEY`; its default model is `gemini-decision-2`, and `decision_model` overrides
+  it only when `decision_model_provider` is `gemini`. `gemini` instead uses an authority-aware
+  generation prompt. Other modes remain `llamacpp` (local cross-encoder GGUF via
+  `llama-server --reranking` from `huggingface.co`, reusing Hermes' or system `llama.cpp` when
+  present or installing on explicit `install llamacpp`; Qwen stays optional), `cohere`
+  (`api.cohere.com` via `COHERE_API_KEY`), `jina` (`api.jina.ai` via `JINA_API_KEY`), or
+  loopback `ollama` (`reranker_ollama_url`). A model re-ranking attempt is bounded by
+  `reranker_timeout_ms` (default `1500`, range `100..10000`); on failure
+  `reranker_fallback` chooses `rrf` (default: preserve fusion, or provider order when there
+  was no fusion) or `local`. Rows carry `reranker_requested`, effective `reranker`,
+  `reranker_fallback_reason` when a fallback happens, and `reranker_elapsed_ms`, separate
+  from search-backend `fallback_used`. See [`docs/configuration.md`](docs/configuration.md)
+  for all ranking keys, migration notes, and failure behavior.
 
 Local processes and binary use:
 

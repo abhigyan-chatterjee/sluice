@@ -140,6 +140,66 @@ def test_desktop_ui_has_draggable_routing_table_and_inline_key_controls():
     assert "ctx.rest('/keys'" in source
 
 
+def test_desktop_pane_exposes_gemini_choice_and_reranker_controls():
+    source = _read(DESKTOP)
+    # New mode with its independent-of-decision-provider label, and the old
+    # ``local (zero-latency BM25/RRF)`` copy that implied decision auto-wiring.
+    assert "{ value: 'gemini_choice'" in source
+    assert "Gemini Decisions document choice" in source
+    assert "local (lexical BM25/RRF only)" in source
+    assert "pointwise ML decision model" in source
+    assert "Gemini Flash, authority-aware" in source
+    assert "local (zero-latency BM25/RRF)" not in source
+    # New settings have controls and are saved as numbers/booleans, not strings.
+    for key in ("reranker_timeout_ms", "reranker_fallback", "reranker_rrf_weight", "reranker_history"):
+        assert f"meta('{key}')" in source, key
+    assert "'reranker_timeout_ms'" in source and "'reranker_rrf_weight'" in source
+    assert "NUMERIC_KEYS" in source
+    # Row reranker fields surface in the test summary.
+    for token in ("reranker_requested", "reranker_fallback_reason", "firstRow.reranker"):
+        assert token in source, token
+
+
+def test_desktop_pane_surfaces_complementarity_and_learning():
+    """Complementarity/learning is its own section, apart from operational health."""
+    source = _read(DESKTOP)
+    assert "Provider complementarity & learning" in source
+    assert "jsx(ComplementaritySection, { status })" in source
+    assert "status.data.complementarity" in source
+    assert "recommended_combos" in source
+    assert "No fan-out comparisons recorded yet" in source
+    # Recommended-combination fields.
+    for token in ("slot_a", "slot_b", "avg_combined_quality", "complementarity", "co_runs", "intent"):
+        assert token in source, token
+    for label in ("Pair", "Intent", "Combined quality", "Complementarity", "Co-runs"):
+        assert label in source, label
+    # Per-provider learning fields and columns, formatted via pct()/avgCount().
+    for token in (
+        "avg_relevance",
+        "avg_authority",
+        "avg_completeness",
+        "avg_unique_urls",
+        "avg_overlap",
+        "avg_top_k_contrib",
+        "readability_rate",
+        "quality_score",
+    ):
+        assert token in source, token
+    for label in (
+        "Provider",
+        "Relevance",
+        "Authority",
+        "Completeness",
+        "Unique URLs",
+        "Overlap",
+        "Top-K %",
+        "Readability",
+        "Quality Score",
+    ):
+        assert label in source, label
+    assert "separate from operational health" in source
+
+
 def test_desktop_pane_uses_no_eval_no_websockets_and_no_markup_queries():
     """PLAN.md:140 and REQUIREMENTS.md §4.5 — no evaluation, no sockets, no app markup."""
     source = _read(DESKTOP)

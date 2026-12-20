@@ -130,18 +130,57 @@ def normalize_searxng_url(raw: Any) -> tuple[str, str]:
 #: Loopback-only hostnames permitted for local Chrome CDP and local Ollama attachment.
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 
-#: Supported result re-ranker modes.
-RERANKER_MODES: tuple[str, ...] = ("local", "decision", "llamacpp", "off", "gemini", "cohere", "jina", "ollama")
+#: Supported result re-ranker modes. ``local`` is lexical (BM25/RRF) only;
+#: ``decision`` pointwise-scores via the configured decision provider;
+#: ``gemini_choice`` asks Gemini Decisions to choose directly among documents,
+#: independently of ``decision_model_provider``; ``gemini`` uses the
+#: authority-aware Flash listwise prompt; ``off`` keeps raw provider order.
+RERANKER_MODES: tuple[str, ...] = (
+    "local",
+    "decision",
+    "llamacpp",
+    "off",
+    "gemini",
+    "gemini_choice",
+    "cohere",
+    "jina",
+    "ollama",
+)
+
+#: Ranking used when a re-ranker fails or times out.
+RERANKER_FALLBACKS: tuple[str, ...] = ("rrf", "local")
+
+RERANKER_TIMEOUT_MS_MIN = 100
+RERANKER_TIMEOUT_MS_MAX = 10000
+RERANKER_RRF_WEIGHT_MIN = 0
+RERANKER_RRF_WEIGHT_MAX = 100
 
 #: Supported System-1 ML decision model providers.
 DECISION_PROVIDERS: tuple[str, ...] = ("off", "gemini", "openai", "typesafe", "llamacpp")
 
 DEFAULT_DECISION_MODELS: dict[str, str] = {
-    "gemini": "gemini-decision-1",
+    "gemini": "gemini-decision-2",
     "openai": "gpt-6-luna",
     "typesafe": "jev-latest",
     "llamacpp": "LiquidAI/d1-2B-GGUF",
 }
+
+
+def gemini_choice_model(settings: Mapping[str, Any]) -> str:
+    """Model for ``reranker_mode = gemini_choice`` (Gemini Decisions direct choice).
+
+    The ``decision_model`` override is reused only when the decision provider
+    is Gemini; with any other provider (or none) the shipped Gemini Decisions
+    default applies, so a GPT/Jev/llama.cpp override is never sent to Gemini.
+    Works on raw or loaded settings alike.
+    """
+    provider = str(settings.get("decision_model_provider") or "off").strip().lower()
+    if provider == "gemini":
+        override = str(settings.get("decision_model") or "").strip()
+        if override:
+            return override
+    return DEFAULT_DECISION_MODELS["gemini"]
+
 
 RECOMMENDED_RERANKER_GGUFS: tuple[str, ...] = (
     "ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF",
@@ -235,6 +274,12 @@ DEFAULTS: dict[str, Any] = {
     "search_fanout": 1,
     "reranker_mode": "local",
     "reranker_model": "",
+    "reranker_timeout_ms": 1500,
+    "reranker_fallback": "rrf",
+    "reranker_rrf_weight": 25,
+    "reranker_history": True,
+    "quality_routing": True,
+    "extraction_probe": False,
     "reranker_ollama_url": "http://127.0.0.1:11434",
     "decision_model_provider": "off",
     "decision_model": "",
@@ -401,6 +446,23 @@ def load_settings(ctx: Any = None) -> dict[str, Any]:
     settings["search_fanout"] = max(1, min(3, fanout))
     rmode = str(settings.get("reranker_mode") or "local").strip().lower()
     settings["reranker_mode"] = rmode if rmode in RERANKER_MODES else "local"
+    settings["reranker_timeout_ms"] = _as_int_clamped(
+        settings.get("reranker_timeout_ms"),
+        DEFAULTS["reranker_timeout_ms"],
+        RERANKER_TIMEOUT_MS_MIN,
+        RERANKER_TIMEOUT_MS_MAX,
+    )
+    rfallback = str(settings.get("reranker_fallback") or "rrf").strip().lower()
+    settings["reranker_fallback"] = rfallback if rfallback in RERANKER_FALLBACKS else "rrf"
+    settings["reranker_rrf_weight"] = _as_int_clamped(
+        settings.get("reranker_rrf_weight"),
+        DEFAULTS["reranker_rrf_weight"],
+        RERANKER_RRF_WEIGHT_MIN,
+        RERANKER_RRF_WEIGHT_MAX,
+    )
+    settings["reranker_history"] = _as_bool(settings.get("reranker_history"), True)
+    settings["quality_routing"] = _as_bool(settings.get("quality_routing"), True)
+    settings["extraction_probe"] = _as_bool(settings.get("extraction_probe"), False)
     ollama_raw = str(settings.get("reranker_ollama_url") or "").strip() or DEFAULTS["reranker_ollama_url"]
     ollama_url, ollama_err = normalize_loopback_url(
         ollama_raw, name="reranker_ollama_url", probe_path="/api/tags"
@@ -520,6 +582,17 @@ def _as_bool(value: Any, default: bool) -> bool:
         if lowered in ("0", "false", "no", "off"):
             return False
     return default
+
+
+def _as_int_clamped(value: Any, default: int, minimum: int, maximum: int) -> int:
+    """Parse *value* as an int and clamp to ``[minimum, maximum]``; garbage keeps *default*."""
+    if isinstance(value, bool):
+        return default
+    try:
+        parsed = int(str(value).strip()) if isinstance(value, str) else int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, min(maximum, parsed))
 
 
 def tier_order(settings: Mapping[str, Any]) -> list[str]:
